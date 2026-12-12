@@ -14,7 +14,7 @@ jobs:
   extract-and-upload:
     runs-on: ubuntu-latest
     steps:
-      - name: Setup Python & Cache Pip
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -28,7 +28,7 @@ jobs:
       - name: Install Fast Telethon deps
         run: pip install -q telethon cryptg FastTelethonhelper
 
-      - name: Fast Download, Single-Pass Extract & Parallel Upload
+      - name: Fast Download, Extract & Upload with Progress Bar
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -72,39 +72,70 @@ jobs:
                       return name
               return "Unknown"
 
-          async def upload_track(client, track, dur_sec):
-              uploaded_file = await fast_upload(client, track["path"])
-              await client.send_file(
-                  TARGET_CHAT_ID,
-                  uploaded_file,
-                  caption=track["caption"],
-                  attributes=[
-                      DocumentAttributeAudio(
-                          duration=int(dur_sec),
-                          title=f"{RAW_TITLE} - {track['lang']}",
-                          performer=track["desc"]
-                      )
-                  ]
-              )
-              print(f"Uploaded: {track['path']} ({track['size_mb']} MB)")
+          def make_bar(pct):
+              filled = int(pct // 10)
+              return "█" * filled + "░" * (10 - filled)
 
           async def main():
               t0 = time.time()
               os.makedirs("out_audio", exist_ok=True)
               client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+              status_msg = await client.send_message(
+                  SRC_CHAT_ID,
+                  f"⚡ **Workflow Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
+              )
 
               try:
                   msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
                   if not msg or not msg.media:
-                      await client.send_message(SRC_CHAT_ID, "❌ Movie file dorakaledu.")
+                      await status_msg.edit("❌ Movie file dorakaledu.")
                       return
 
-                  # 1. Parallel Fast Download
-                  print("Fast downloading movie...")
-                  movie_file = await fast_download(client, msg, download_folder="./")
-                  print(f"Downloaded in {round(time.time() - t0, 1)}s -> {movie_file}")
+                  # Check 2 GB bot limit
+                  file_size = getattr(msg.file, "size", 0) or 0
+                  if file_size > 2 * 1024 * 1024 * 1024:
+                      gb = round(file_size / (1024 ** 3), 2)
+                      await status_msg.edit(
+                          f"❌ **File too large ({gb} GB)!**\nTelegram Bot limit **2 GB** matrame. 2 GB lopala unna movie forward chey."
+                      )
+                      return
 
-                  # 2. Probe metadata
+                  # 1. Parallel Fast Download with Live Progress Bar
+                  dl_start = time.time()
+                  last_edit = [0]
+
+                  async def dl_progress(current, total):
+                      now = time.time()
+                      if now - last_edit[0] < 4 and current < total:
+                          return
+                      last_edit[0] = now
+                      pct = (current / total * 100) if total else 0
+                      elapsed = max(now - dl_start, 0.1)
+                      speed = (current / (1024 * 1024)) / elapsed
+                      cur_mb = current / (1024 * 1024)
+                      tot_mb = total / (1024 * 1024)
+                      try:
+                          await status_msg.edit(
+                              f"⬇️ **Downloading Movie...**\n"
+                              f"🎬 `{RAW_TITLE}`\n\n"
+                              f"`[{make_bar(pct)}]` **{pct:.1f}%**\n"
+                              f"📦 {cur_mb:.1f} MB / {tot_mb:.1f} MB\n"
+                              f"🚀 Speed: {speed:.1f} MB/s"
+                          )
+                      except Exception:
+                          pass
+
+                  movie_file = await fast_download(
+                      client, msg, download_folder="./", progress_bar_function=dl_progress
+                  )
+
+                  # 2. Extract Audio Tracks
+                  await status_msg.edit(
+                      f"⚙️ **Extracting Original Audio Tracks...**\n"
+                      f"🎬 `{RAW_TITLE}`\n\n"
+                      f"`[██████████]` No Compression (`-c:a copy`)"
+                  )
+
                   probe = json.loads(subprocess.check_output([
                       "ffprobe", "-v", "quiet", "-print_format", "json",
                       "-show_format", "-show_streams", movie_file
@@ -117,10 +148,9 @@ jobs:
 
                   audio_streams = [st for st in probe.get("streams", []) if st.get("codec_type") == "audio"]
                   if not audio_streams:
-                      await client.send_message(SRC_CHAT_ID, "❌ Audio tracks emi levu.")
+                      await status_msg.edit("❌ Ee movie lo audio tracks emi levu.")
                       return
 
-                  # 3. Single-pass ffmpeg command (extracts all tracks in 1 read)
                   ffmpeg_cmd = ["ffmpeg", "-y", "-i", movie_file]
                   tracks_info = []
                   safe_title = re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE)[:60].strip()
@@ -139,22 +169,15 @@ jobs:
 
                       out_path = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{ext}"
                       ffmpeg_cmd += ["-vn", "-map", f"0:a:{idx}", "-c:a", "copy", out_path]
+                      tracks_info.append({"path": out_path, "lang": lang, "desc": desc})
 
-                      tracks_info.append({
-                          "path": out_path,
-                          "lang": lang,
-                          "desc": desc,
-                      })
-
-                  t_ext = time.time()
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                  print(f"Extracted {len(tracks_info)} track(s) in {round(time.time() - t_ext, 1)}s")
 
-                  # Prepare captions with exact MB size
-                  for tr in tracks_info:
+                  # 3. Upload Tracks to Channel with Progress Bar
+                  total_tracks = len(tracks_info)
+                  for idx, tr in enumerate(tracks_info, start=1):
                       size_mb = round(os.path.getsize(tr["path"]) / (1024 * 1024), 2)
-                      tr["size_mb"] = size_mb
-                      tr["caption"] = (
+                      caption = (
                           f"🎬 **{RAW_TITLE}**\n"
                           f"🌐 **Language:** {tr['lang']}\n"
                           f"📝 **Description:** {tr['desc']}\n"
@@ -162,14 +185,52 @@ jobs:
                           f"📦 **Size:** {size_mb} MB"
                       )
 
-                  # 4. Parallel Fast Upload to Channel
-                  await asyncio.gather(*(upload_track(client, tr, dur_sec) for tr in tracks_info))
+                      ul_start = time.time()
+                      ul_last = [0]
+
+                      async def ul_progress(current, total, idx=idx, lang=tr["lang"]):
+                          now = time.time()
+                          if now - ul_last[0] < 4 and current < total:
+                              return
+                          ul_last[0] = now
+                          pct = (current / total * 100) if total else 0
+                          elapsed = max(now - ul_start, 0.1)
+                          speed = (current / (1024 * 1024)) / elapsed
+                          try:
+                              await status_msg.edit(
+                                  f"⬆️ **Uploading Audio ({idx}/{total_tracks})...**\n"
+                                  f"🌐 **Language:** {lang}\n\n"
+                                  f"`[{make_bar(pct)}]` **{pct:.1f}%**\n"
+                                  f"🚀 Speed: {speed:.1f} MB/s"
+                              )
+                          except Exception:
+                              pass
+
+                      uploaded_file = await fast_upload(
+                          client, tr["path"], progress_bar_function=ul_progress
+                      )
+                      await client.send_file(
+                          TARGET_CHAT_ID,
+                          uploaded_file,
+                          caption=caption,
+                          attributes=[
+                              DocumentAttributeAudio(
+                                  duration=int(dur_sec),
+                                  title=f"{RAW_TITLE} - {tr['lang']}",
+                                  performer=tr["desc"]
+                              )
+                          ]
+                      )
 
                   total_time = round(time.time() - t0, 1)
-                  await client.send_message(
-                      SRC_CHAT_ID,
-                      f"⚡ **Done in {total_time}s!** {len(tracks_info)} audio track(s) channel lo upload ayyayi."
+                  await status_msg.edit(
+                      f"✅ **Done in {total_time}s!**\n"
+                      f"🎬 `{RAW_TITLE}`\n"
+                      f"🎧 {total_tracks} uncompressed audio track(s) channel lo upload ayyayi."
                   )
+              except Exception as e:
+                  await status_msg.edit(f"❌ **Error:** `{e}`")
+                  raise
               finally:
                   await client.disconnect()
 
