@@ -1,0 +1,159 @@
+name: Extract Uncompressed Audio & Upload to Channel
+
+on:
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        description: "Telegram Chat ID where movie was forwarded"
+        required: true
+      message_id:
+        description: "Telegram Message ID of the movie"
+        required: true
+      movie_title:
+        description: "Movie Title / Filename"
+        required: true
+
+jobs:
+  extract-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ffmpeg & Python dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install telethon cryptg
+
+      - name: Download movie, extract raw audio & upload to channel
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TARGET_CHAT_ID: ${{ secrets.TARGET_CHAT_ID }}
+          SRC_CHAT_ID: ${{ inputs.chat_id }}
+          SRC_MSG_ID: ${{ inputs.message_id }}
+          MOVIE_TITLE: ${{ inputs.movie_title }}
+        run: |
+          python3 - <<'EOF'
+          import os, json, re, asyncio, subprocess
+          from telethon import TelegramClient
+          from telethon.tl.types import DocumentAttributeAudio
+
+          API_ID = int(os.environ["TG_API_ID"])
+          API_HASH = os.environ["TG_API_HASH"]
+          BOT_TOKEN = os.environ["BOT_TOKEN"]
+          TARGET_CHAT_ID = int(os.environ["TARGET_CHAT_ID"])
+          SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
+          SRC_MSG_ID = int(os.environ["SRC_MSG_ID"])
+          RAW_TITLE = os.environ["MOVIE_TITLE"]
+
+          LANG_MAP = {
+              "tel": "Telugu", "te": "Telugu",
+              "hin": "Hindi", "hi": "Hindi",
+              "tam": "Tamil", "ta": "Tamil",
+              "kan": "Kannada", "kn": "Kannada",
+              "mal": "Malayalam", "ml": "Malayalam",
+              "eng": "English", "en": "English",
+          }
+
+          CODEC_EXT = {
+              "aac": "m4a",
+              "ac3": "ac3",
+              "eac3": "eac3",
+              "dts": "dts",
+              "opus": "opus",
+              "flac": "flac",
+              "mp3": "mp3",
+          }
+
+          def fallback_lang(text):
+              for name in ["Telugu", "Hindi", "Tamil", "Kannada", "Malayalam", "English"]:
+                  if re.search(rf"\b{name}\b", text, re.I):
+                      return name
+              return "Unknown"
+
+          async def main():
+              os.makedirs("out_audio", exist_ok=True)
+              client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+
+              try:
+                  # 1. Fetch & download forwarded movie from Telegram
+                  msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
+                  if not msg or not msg.media:
+                      await client.send_message(SRC_CHAT_ID, "❌ Movie file download cheyyalekapoya.")
+                      return
+
+                  print("Downloading movie from Telegram...")
+                  movie_file = await client.download_media(msg, file="input_movie.mkv")
+                  print(f"Downloaded: {movie_file}")
+
+                  # 2. Probe audio streams
+                  probe = json.loads(subprocess.check_output([
+                      "ffprobe", "-v", "quiet", "-print_format", "json",
+                      "-show_format", "-show_streams", movie_file
+                  ]))
+
+                  dur_sec = float(probe.get("format", {}).get("duration", 0) or 0)
+                  h = int(dur_sec // 3600)
+                  m = int((dur_sec % 3600) // 60)
+                  s = int(dur_sec % 60)
+                  runtime_str = f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s"
+
+                  audio_streams = [st for st in probe.get("streams", []) if st.get("codec_type") == "audio"]
+                  if not audio_streams:
+                      await client.send_message(SRC_CHAT_ID, "❌ Ee movie lo audio tracks emi levu.")
+                      return
+
+                  # 3. Extract each audio track without compression & upload to channel
+                  for idx, st in enumerate(audio_streams):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      lang = LANG_MAP.get(code) or fallback_lang(RAW_TITLE)
+
+                      codec_raw = (st.get("codec_name") or "audio").lower()
+                      ext = CODEC_EXT.get(codec_raw, "mka")
+                      ch = st.get("channels")
+                      ch_desc = "5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else ""))
+                      track_title = tags.get("title") or ""
+                      desc_parts = [p for p in [codec_raw.upper(), ch_desc, track_title] if p]
+                      description = " • ".join(desc_parts) if desc_parts else "Original Audio"
+
+                      safe_title = re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE)[:60].strip()
+                      out_path = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{ext}"
+
+                      subprocess.run([
+                          "ffmpeg", "-y", "-i", movie_file, "-vn",
+                          "-map", f"0:a:{idx}", "-c:a", "copy", out_path
+                      ], check=True)
+
+                      size_mb = round(os.path.getsize(out_path) / (1024 * 1024), 2)
+
+                      caption = (
+                          f"🎬 **{RAW_TITLE}**\n"
+                          f"🌐 **Language:** {lang}\n"
+                          f"📝 **Description:** {description}\n"
+                          f"⏱ **Runtime:** {runtime_str}\n"
+                          f"📦 **Size:** {size_mb} MB"
+                      )
+
+                      print(f"Uploading {out_path} ({size_mb} MB) to channel...")
+                      await client.send_file(
+                          TARGET_CHAT_ID,
+                          out_path,
+                          caption=caption,
+                          attributes=[
+                              DocumentAttributeAudio(
+                                  duration=int(dur_sec),
+                                  title=f"{RAW_TITLE} - {lang}",
+                                  performer=description
+                              )
+                          ]
+                      )
+
+                  await client.send_message(
+                      SRC_CHAT_ID,
+                      f"✅ **Done!** {len(audio_streams)} audio track(s) channel lo upload ayyayi."
+                  )
+              finally:
+                  await client.disconnect()
+
+          asyncio.run(main())
+          EOF
