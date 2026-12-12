@@ -58,7 +58,7 @@ jobs:
               # Remove @usernames, URLs, and t.me links
               text = re.sub(r'@\w+', '', text)
               text = re.sub(r'(https?://\S+|t\.me/\S+|www\.\S+)', '', text, flags=re.I)
-              # Remove Filename / File Name prefixes (normal & stylized)
+              # Remove Filename / File Name prefixes
               text = re.sub(r'^[\W_]*(?:file\s*name|fɪʟᴇɴᴀᴍᴇ)\s*[:\-–—]?\s*', '', text, flags=re.I)
               # Remove common promo words
               text = re.sub(r'\b(join\s+in\s+telegram|join\s+with\s+us|telegram)\b', '', text, flags=re.I)
@@ -104,12 +104,12 @@ jobs:
                       await status_msg.edit("❌ Movie file dorakaledu.")
                       return
 
-                  # Check 2 GB bot limit
+                  # Check 4 GB download limit
                   file_size = getattr(msg.file, "size", 0) or 0
-                  if file_size > 2 * 1024 * 1024 * 1024:
+                  if file_size > 4 * 1024 * 1024 * 1024:
                       gb = round(file_size / (1024 ** 3), 2)
                       await status_msg.edit(
-                          f"❌ **File too large ({gb} GB)!**\nTelegram Bot limit **2 GB** matrame."
+                          f"❌ **File too large ({gb} GB)!**\nTelegram max limit **4 GB** matrame."
                       )
                       return
 
@@ -153,7 +153,7 @@ jobs:
                       ch = st.get("channels")
                       ch_desc = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else "")))
 
-                      # Clean bitrate info (ignores spammy track titles completely)
+                      # Clean bitrate info (ignores spammy track titles)
                       bps = st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng")
                       br_str = f"{round(int(bps) / 1000)} kbps" if bps and str(bps).isdigit() else ""
 
@@ -164,6 +164,10 @@ jobs:
                       tracks_info.append({"path": out_path, "lang": lang, "desc": desc})
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                  # Free up disk space immediately after extraction
+                  if os.path.exists(movie_file):
+                      os.remove(movie_file)
 
                   # 3. Upload Tracks to Channel
                   total_tracks = len(tracks_info)
