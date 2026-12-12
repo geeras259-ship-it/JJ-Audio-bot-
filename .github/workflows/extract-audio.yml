@@ -75,10 +75,6 @@ jobs:
                       return name
               return "Unknown"
 
-          def make_bar(pct):
-              filled = int(pct // 10)
-              return "█" * filled + "░" * (10 - filled)
-
           async def main():
               t0 = time.time()
               os.makedirs("out_audio", exist_ok=True)
@@ -99,44 +95,19 @@ jobs:
                   if file_size > 2 * 1024 * 1024 * 1024:
                       gb = round(file_size / (1024 ** 3), 2)
                       await status_msg.edit(
-                          f"❌ **File too large ({gb} GB)!**\nTelegram Bot limit **2 GB** matrame. 2 GB lopala unna movie forward chey."
+                          f"❌ **File too large ({gb} GB)!**\nTelegram Bot limit **2 GB** matrame."
                       )
                       return
 
-                  # 1. Parallel Fast Download with Live Progress Bar
-                  dl_start = time.time()
-                  last_edit = [0]
-
-                  async def dl_progress(current, total):
-                      now = time.time()
-                      if now - last_edit[0] < 4 and current < total:
-                          return
-                      last_edit[0] = now
-                      pct = (current / total * 100) if total else 0
-                      elapsed = max(now - dl_start, 0.1)
-                      speed = (current / (1024 * 1024)) / elapsed
-                      cur_mb = current / (1024 * 1024)
-                      tot_mb = total / (1024 * 1024)
-                      try:
-                          await status_msg.edit(
-                              f"⬇️ **Downloading Movie...**\n"
-                              f"🎬 `{RAW_TITLE}`\n\n"
-                              f"`[{make_bar(pct)}]` **{pct:.1f}%**\n"
-                              f"📦 {cur_mb:.1f} MB / {tot_mb:.1f} MB\n"
-                              f"🚀 Speed: {speed:.1f} MB/s"
-                          )
-                      except Exception:
-                          pass
-
+                  # 1. Parallel Fast Download (auto live progress bar on status_msg)
+                  await status_msg.edit(f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
                   movie_file = await fast_download(
-                      client, msg, download_folder="./", progress_bar_function=dl_progress
+                      client, msg, reply=status_msg, download_folder="./"
                   )
 
                   # 2. Extract Audio Tracks
                   await status_msg.edit(
-                      f"⚙️ **Extracting Original Audio Tracks...**\n"
-                      f"🎬 `{RAW_TITLE}`\n\n"
-                      f"`[██████████]` No Compression (`-c:a copy`)"
+                      f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`"
                   )
 
                   probe = json.loads(subprocess.check_output([
@@ -176,7 +147,7 @@ jobs:
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                  # 3. Upload Tracks to Channel with Progress Bar
+                  # 3. Upload Tracks to Channel (auto live progress bar on status_msg)
                   total_tracks = len(tracks_info)
                   for idx, tr in enumerate(tracks_info, start=1):
                       size_mb = round(os.path.getsize(tr["path"]) / (1024 * 1024), 2)
@@ -188,29 +159,11 @@ jobs:
                           f"📦 **Size:** {size_mb} MB"
                       )
 
-                      ul_start = time.time()
-                      ul_last = [0]
-
-                      async def ul_progress(current, total, idx=idx, lang=tr["lang"]):
-                          now = time.time()
-                          if now - ul_last[0] < 4 and current < total:
-                              return
-                          ul_last[0] = now
-                          pct = (current / total * 100) if total else 0
-                          elapsed = max(now - ul_start, 0.1)
-                          speed = (current / (1024 * 1024)) / elapsed
-                          try:
-                              await status_msg.edit(
-                                  f"⬆️ **Uploading Audio ({idx}/{total_tracks})...**\n"
-                                  f"🌐 **Language:** {lang}\n\n"
-                                  f"`[{make_bar(pct)}]` **{pct:.1f}%**\n"
-                                  f"🚀 Speed: {speed:.1f} MB/s"
-                              )
-                          except Exception:
-                              pass
-
+                      await status_msg.edit(
+                          f"⬆️ **Uploading ({idx}/{total_tracks}) - {tr['lang']}...**"
+                      )
                       uploaded_file = await fast_upload(
-                          client, tr["path"], progress_bar_function=ul_progress
+                          client, tr["path"], reply=status_msg
                       )
                       await client.send_file(
                           TARGET_CHAT_ID,
