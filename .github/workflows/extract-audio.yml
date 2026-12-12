@@ -53,7 +53,21 @@ jobs:
           TARGET_CHAT_ID = int(os.environ["TARGET_CHAT_ID"])
           SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
           SRC_MSG_ID = int(os.environ["SRC_MSG_ID"])
-          RAW_TITLE = os.environ["MOVIE_TITLE"]
+
+          def clean_title(text):
+              # Remove @usernames, URLs, and t.me links
+              text = re.sub(r'@\w+', '', text)
+              text = re.sub(r'(https?://\S+|t\.me/\S+|www\.\S+)', '', text, flags=re.I)
+              # Remove Filename / File Name prefixes (normal & stylized)
+              text = re.sub(r'^[\W_]*(?:file\s*name|fɪʟᴇɴᴀᴍᴇ)\s*[:\-–—]?\s*', '', text, flags=re.I)
+              # Remove common promo words
+              text = re.sub(r'\b(join\s+in\s+telegram|join\s+with\s+us|telegram)\b', '', text, flags=re.I)
+              # Clean leading/trailing symbols & extra spaces
+              text = re.sub(r'^[\s\-–—:|._]+', '', text)
+              text = re.sub(r'\s{2,}', ' ', text).strip()
+              return text or "Movie Audio"
+
+          RAW_TITLE = clean_title(os.environ["MOVIE_TITLE"])
 
           LANG_MAP = {
               "tel": "Telugu", "te": "Telugu",
@@ -99,7 +113,7 @@ jobs:
                       )
                       return
 
-                  # 1. Parallel Fast Download (auto live progress bar on status_msg)
+                  # 1. Parallel Fast Download
                   await status_msg.edit(f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
                   movie_file = await fast_download(
                       client, msg, reply=status_msg, download_folder="./"
@@ -137,9 +151,13 @@ jobs:
                       codec_raw = (st.get("codec_name") or "audio").lower()
                       ext = CODEC_EXT.get(codec_raw, "mka")
                       ch = st.get("channels")
-                      ch_desc = "5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else ""))
-                      track_title = tags.get("title") or ""
-                      desc = " • ".join([p for p in [codec_raw.upper(), ch_desc, track_title] if p]) or "Original Audio"
+                      ch_desc = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else "")))
+
+                      # Clean bitrate info (ignores spammy track titles completely)
+                      bps = st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng")
+                      br_str = f"{round(int(bps) / 1000)} kbps" if bps and str(bps).isdigit() else ""
+
+                      desc = " • ".join([p for p in [codec_raw.upper(), ch_desc, br_str] if p]) or "Original Audio"
 
                       out_path = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{ext}"
                       ffmpeg_cmd += ["-vn", "-map", f"0:a:{idx}", "-c:a", "copy", out_path]
@@ -147,7 +165,7 @@ jobs:
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                  # 3. Upload Tracks to Channel (auto live progress bar on status_msg)
+                  # 3. Upload Tracks to Channel
                   total_tracks = len(tracks_info)
                   for idx, tr in enumerate(tracks_info, start=1):
                       size_mb = round(os.path.getsize(tr["path"]) / (1024 * 1024), 2)
