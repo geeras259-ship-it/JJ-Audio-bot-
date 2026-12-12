@@ -1,28 +1,34 @@
-name: Extract Uncompressed Audio & Upload to Channel
+name: Fast Uncompressed Audio Extractor
 
 on:
   workflow_dispatch:
     inputs:
       chat_id:
-        description: "Telegram Chat ID where movie was forwarded"
         required: true
       message_id:
-        description: "Telegram Message ID of the movie"
         required: true
       movie_title:
-        description: "Movie Title / Filename"
         required: true
 
 jobs:
   extract-and-upload:
     runs-on: ubuntu-latest
     steps:
-      - name: Install ffmpeg & Python dependencies
-        run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          pip install telethon cryptg
+      - name: Setup Python & Cache Pip
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-      - name: Download movie, extract raw audio & upload to channel
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-telethon-fast
+
+      - name: Install Fast Telethon deps
+        run: pip install -q telethon cryptg FastTelethonhelper
+
+      - name: Fast Download, Single-Pass Extract & Parallel Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -33,9 +39,10 @@ jobs:
           MOVIE_TITLE: ${{ inputs.movie_title }}
         run: |
           python3 - <<'EOF'
-          import os, json, re, asyncio, subprocess
+          import os, json, re, time, asyncio, subprocess
           from telethon import TelegramClient
           from telethon.tl.types import DocumentAttributeAudio
+          from FastTelethonhelper import fast_download, fast_upload
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -55,13 +62,8 @@ jobs:
           }
 
           CODEC_EXT = {
-              "aac": "m4a",
-              "ac3": "ac3",
-              "eac3": "eac3",
-              "dts": "dts",
-              "opus": "opus",
-              "flac": "flac",
-              "mp3": "mp3",
+              "aac": "m4a", "ac3": "ac3", "eac3": "eac3",
+              "dts": "dts", "opus": "opus", "flac": "flac", "mp3": "mp3",
           }
 
           def fallback_lang(text):
@@ -70,39 +72,59 @@ jobs:
                       return name
               return "Unknown"
 
+          async def upload_track(client, track, dur_sec):
+              uploaded_file = await fast_upload(client, track["path"])
+              await client.send_file(
+                  TARGET_CHAT_ID,
+                  uploaded_file,
+                  caption=track["caption"],
+                  attributes=[
+                      DocumentAttributeAudio(
+                          duration=int(dur_sec),
+                          title=f"{RAW_TITLE} - {track['lang']}",
+                          performer=track["desc"]
+                      )
+                  ]
+              )
+              print(f"Uploaded: {track['path']} ({track['size_mb']} MB)")
+
           async def main():
+              t0 = time.time()
               os.makedirs("out_audio", exist_ok=True)
               client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
               try:
-                  # 1. Fetch & download forwarded movie from Telegram
                   msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
                   if not msg or not msg.media:
-                      await client.send_message(SRC_CHAT_ID, "❌ Movie file download cheyyalekapoya.")
+                      await client.send_message(SRC_CHAT_ID, "❌ Movie file dorakaledu.")
                       return
 
-                  print("Downloading movie from Telegram...")
-                  movie_file = await client.download_media(msg, file="input_movie.mkv")
-                  print(f"Downloaded: {movie_file}")
+                  # 1. Parallel Fast Download
+                  print("Fast downloading movie...")
+                  movie_file = await fast_download(client, msg, download_folder="./")
+                  print(f"Downloaded in {round(time.time() - t0, 1)}s -> {movie_file}")
 
-                  # 2. Probe audio streams
+                  # 2. Probe metadata
                   probe = json.loads(subprocess.check_output([
                       "ffprobe", "-v", "quiet", "-print_format", "json",
                       "-show_format", "-show_streams", movie_file
                   ]))
 
                   dur_sec = float(probe.get("format", {}).get("duration", 0) or 0)
-                  h = int(dur_sec // 3600)
-                  m = int((dur_sec % 3600) // 60)
-                  s = int(dur_sec % 60)
+                  h, rem = divmod(int(dur_sec), 3600)
+                  m, s = divmod(rem, 60)
                   runtime_str = f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s"
 
                   audio_streams = [st for st in probe.get("streams", []) if st.get("codec_type") == "audio"]
                   if not audio_streams:
-                      await client.send_message(SRC_CHAT_ID, "❌ Ee movie lo audio tracks emi levu.")
+                      await client.send_message(SRC_CHAT_ID, "❌ Audio tracks emi levu.")
                       return
 
-                  # 3. Extract each audio track without compression & upload to channel
+                  # 3. Single-pass ffmpeg command (extracts all tracks in 1 read)
+                  ffmpeg_cmd = ["ffmpeg", "-y", "-i", movie_file]
+                  tracks_info = []
+                  safe_title = re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE)[:60].strip()
+
                   for idx, st in enumerate(audio_streams):
                       tags = st.get("tags", {}) or {}
                       code = (tags.get("language") or "").lower()
@@ -113,44 +135,40 @@ jobs:
                       ch = st.get("channels")
                       ch_desc = "5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else ""))
                       track_title = tags.get("title") or ""
-                      desc_parts = [p for p in [codec_raw.upper(), ch_desc, track_title] if p]
-                      description = " • ".join(desc_parts) if desc_parts else "Original Audio"
+                      desc = " • ".join([p for p in [codec_raw.upper(), ch_desc, track_title] if p]) or "Original Audio"
 
-                      safe_title = re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE)[:60].strip()
                       out_path = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{ext}"
+                      ffmpeg_cmd += ["-vn", "-map", f"0:a:{idx}", "-c:a", "copy", out_path]
 
-                      subprocess.run([
-                          "ffmpeg", "-y", "-i", movie_file, "-vn",
-                          "-map", f"0:a:{idx}", "-c:a", "copy", out_path
-                      ], check=True)
+                      tracks_info.append({
+                          "path": out_path,
+                          "lang": lang,
+                          "desc": desc,
+                      })
 
-                      size_mb = round(os.path.getsize(out_path) / (1024 * 1024), 2)
+                  t_ext = time.time()
+                  subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  print(f"Extracted {len(tracks_info)} track(s) in {round(time.time() - t_ext, 1)}s")
 
-                      caption = (
+                  # Prepare captions with exact MB size
+                  for tr in tracks_info:
+                      size_mb = round(os.path.getsize(tr["path"]) / (1024 * 1024), 2)
+                      tr["size_mb"] = size_mb
+                      tr["caption"] = (
                           f"🎬 **{RAW_TITLE}**\n"
-                          f"🌐 **Language:** {lang}\n"
-                          f"📝 **Description:** {description}\n"
+                          f"🌐 **Language:** {tr['lang']}\n"
+                          f"📝 **Description:** {tr['desc']}\n"
                           f"⏱ **Runtime:** {runtime_str}\n"
                           f"📦 **Size:** {size_mb} MB"
                       )
 
-                      print(f"Uploading {out_path} ({size_mb} MB) to channel...")
-                      await client.send_file(
-                          TARGET_CHAT_ID,
-                          out_path,
-                          caption=caption,
-                          attributes=[
-                              DocumentAttributeAudio(
-                                  duration=int(dur_sec),
-                                  title=f"{RAW_TITLE} - {lang}",
-                                  performer=description
-                              )
-                          ]
-                      )
+                  # 4. Parallel Fast Upload to Channel
+                  await asyncio.gather(*(upload_track(client, tr, dur_sec) for tr in tracks_info))
 
+                  total_time = round(time.time() - t0, 1)
                   await client.send_message(
                       SRC_CHAT_ID,
-                      f"✅ **Done!** {len(audio_streams)} audio track(s) channel lo upload ayyayi."
+                      f"⚡ **Done in {total_time}s!** {len(tracks_info)} audio track(s) channel lo upload ayyayi."
                   )
               finally:
                   await client.disconnect()
