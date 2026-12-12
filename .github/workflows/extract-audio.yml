@@ -55,14 +55,10 @@ jobs:
           SRC_MSG_ID = int(os.environ["SRC_MSG_ID"])
 
           def clean_title(text):
-              # Remove @usernames, URLs, and t.me links
               text = re.sub(r'@\w+', '', text)
               text = re.sub(r'(https?://\S+|t\.me/\S+|www\.\S+)', '', text, flags=re.I)
-              # Remove Filename / File Name prefixes
               text = re.sub(r'^[\W_]*(?:file\s*name|fɪʟᴇɴᴀᴍᴇ)\s*[:\-–—]?\s*', '', text, flags=re.I)
-              # Remove common promo words
               text = re.sub(r'\b(join\s+in\s+telegram|join\s+with\s+us|telegram)\b', '', text, flags=re.I)
-              # Clean leading/trailing symbols & extra spaces
               text = re.sub(r'^[\s\-–—:|._]+', '', text)
               text = re.sub(r'\s{2,}', ' ', text).strip()
               return text or "Movie Audio"
@@ -83,11 +79,25 @@ jobs:
               "dts": "dts", "opus": "opus", "flac": "flac", "mp3": "mp3",
           }
 
-          def fallback_lang(text):
-              for name in ["Telugu", "Hindi", "Tamil", "Kannada", "Malayalam", "English"]:
-                  if re.search(rf"\b{name}\b", text, re.I):
-                      return name
-              return "Unknown"
+          TITLE_LANG_PATTERN = re.compile(
+              r'\b(Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng)\b', re.I
+          )
+          SHORT_TO_FULL = {
+              "tel": "Telugu", "telugu": "Telugu",
+              "tam": "Tamil", "tamil": "Tamil",
+              "hin": "Hindi", "hindi": "Hindi",
+              "mal": "Malayalam", "malayalam": "Malayalam",
+              "kan": "Kannada", "kannada": "Kannada",
+              "eng": "English", "english": "English",
+          }
+
+          def extract_langs_from_title(text):
+              found = []
+              for m in TITLE_LANG_PATTERN.findall(text):
+                  full = SHORT_TO_FULL[m.lower()]
+                  if full not in found:
+                      found.append(full)
+              return found
 
           async def main():
               t0 = time.time()
@@ -104,7 +114,6 @@ jobs:
                       await status_msg.edit("❌ Movie file dorakaledu.")
                       return
 
-                  # Check 4 GB download limit
                   file_size = getattr(msg.file, "size", 0) or 0
                   if file_size > 4 * 1024 * 1024 * 1024:
                       gb = round(file_size / (1024 ** 3), 2)
@@ -113,13 +122,11 @@ jobs:
                       )
                       return
 
-                  # 1. Parallel Fast Download
                   await status_msg.edit(f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
                   movie_file = await fast_download(
                       client, msg, reply=status_msg, download_folder="./"
                   )
 
-                  # 2. Extract Audio Tracks
                   await status_msg.edit(
                       f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`"
                   )
@@ -139,6 +146,7 @@ jobs:
                       await status_msg.edit("❌ Ee movie lo audio tracks emi levu.")
                       return
 
+                  title_langs = extract_langs_from_title(RAW_TITLE)
                   ffmpeg_cmd = ["ffmpeg", "-y", "-i", movie_file]
                   tracks_info = []
                   safe_title = re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE)[:60].strip()
@@ -146,14 +154,22 @@ jobs:
                   for idx, st in enumerate(audio_streams):
                       tags = st.get("tags", {}) or {}
                       code = (tags.get("language") or "").lower()
-                      lang = LANG_MAP.get(code) or fallback_lang(RAW_TITLE)
+                      track_title = tags.get("title") or ""
+
+                      # 1. Check ISO language tag -> 2. Check track title -> 3. Match order from movie title
+                      lang = LANG_MAP.get(code)
+                      if not lang and track_title:
+                          m = TITLE_LANG_PATTERN.search(track_title)
+                          if m:
+                              lang = SHORT_TO_FULL[m.group(1).lower()]
+                      if not lang:
+                          lang = title_langs[idx] if idx < len(title_langs) else f"Track {idx+1}"
 
                       codec_raw = (st.get("codec_name") or "audio").lower()
                       ext = CODEC_EXT.get(codec_raw, "mka")
                       ch = st.get("channels")
                       ch_desc = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else "")))
 
-                      # Clean bitrate info (ignores spammy track titles)
                       bps = st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng")
                       br_str = f"{round(int(bps) / 1000)} kbps" if bps and str(bps).isdigit() else ""
 
@@ -165,11 +181,9 @@ jobs:
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                  # Free up disk space immediately after extraction
                   if os.path.exists(movie_file):
                       os.remove(movie_file)
 
-                  # 3. Upload Tracks to Channel
                   total_tracks = len(tracks_info)
                   for idx, tr in enumerate(tracks_info, start=1):
                       size_mb = round(os.path.getsize(tr["path"]) / (1024 * 1024), 2)
