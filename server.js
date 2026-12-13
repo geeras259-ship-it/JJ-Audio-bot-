@@ -53,7 +53,7 @@ function decryptData(payload) {
   return JSON.parse(dec);
 }
 
-// --- Load & Save B2 Accounts in GitHub (Persistent across Render restarts) ---
+// --- Load & Save B2 Accounts in GitHub ---
 async function loadB2Accounts() {
   try {
     const res = await fetch(
@@ -360,6 +360,11 @@ const MAIN_MENU_BTN = [
   ],
 ];
 
+const ADD_B2_STEP1_TEXT =
+  "➕ <b>Add New Backblaze B2 Account (Step 1/3)</b>\n\n" +
+  "1️⃣ Mundhu nee <b>Key ID</b> pampu:\n" +
+  "<i>(Auto-delete avuthundi & encrypted ga save avuthundi)</i>";
+
 function getAudioStepUI(state) {
   const count = state.audioIds.length;
   const text =
@@ -443,16 +448,8 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (data === "add_b2") {
-        userState.set(chatId, { mode: "wait_add_b2", promptMsgId: msgId });
-        return editMsg(
-          chatId,
-          msgId,
-          "➕ <b>Add New Backblaze B2 Account</b>\n\n" +
-            "Ee format lo details pampu:\n" +
-            "<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>\n\n" +
-            "<i>(Security kosam nee message ventane auto-delete avuthundi & keys encrypted ga save avuthayi)</i>",
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
+        userState.set(chatId, { mode: "wait_b2_key_id", promptMsgId: msgId });
+        return editMsg(chatId, msgId, ADD_B2_STEP1_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
       }
 
       if (data === "manage_b2") {
@@ -590,15 +587,8 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     }
 
     if (text === "/addb2") {
-      const sent = await sendMsg(
-        chatId,
-        "➕ <b>Add New Backblaze B2 Account</b>\n\n" +
-          "Ee format lo details pampu:\n" +
-          "<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>\n\n" +
-          "<i>(Auto-delete avuthundi & encrypted ga save avuthundi)</i>",
-        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-      );
-      userState.set(chatId, { mode: "wait_add_b2", promptMsgId: sent?.result?.message_id });
+      const sent = await sendMsg(chatId, ADD_B2_STEP1_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
+      userState.set(chatId, { mode: "wait_b2_key_id", promptMsgId: sent?.result?.message_id });
       return;
     }
 
@@ -665,33 +655,54 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
 
     const state = userState.get(chatId);
 
-    // Handle Adding New B2 Account directly in Bot
-    if (state?.mode === "wait_add_b2" && text && !text.startsWith("/")) {
+    // --- Step-by-Step Add B2 Flow ---
+    if (state?.mode === "wait_b2_key_id" && text && !text.startsWith("/")) {
       await deleteMsg(chatId, msgId);
-      const parts = text.split("|").map((s) => s.trim());
-      if (parts.length !== 3) {
-        return updateOrSend(
-          chatId,
-          state,
-          "❌ <b>Wrong format!</b> Ila pampu:\n<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>",
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
-      }
+      state.keyId = text;
+      state.mode = "wait_b2_app_key";
+      return updateOrSend(
+        chatId,
+        state,
+        "➕ <b>Add New Backblaze B2 Account (Step 2/3)</b>\n\n" +
+          "✅ Key ID saved!\n" +
+          "2️⃣ Ippudu nee <b>Application Key</b> pampu:",
+        [[{ text: "❌ Cancel", callback_data: "cancel" }]]
+      );
+    }
 
+    if (state?.mode === "wait_b2_app_key" && text && !text.startsWith("/")) {
+      await deleteMsg(chatId, msgId);
+      state.appKey = text;
+      state.mode = "wait_b2_bucket";
+      return updateOrSend(
+        chatId,
+        state,
+        "➕ <b>Add New Backblaze B2 Account (Step 3/3)</b>\n\n" +
+          "✅ Key ID saved!\n" +
+          "✅ Application Key saved!\n" +
+          "3️⃣ Final ga nee <b>Bucket Name</b> pampu:",
+        [[{ text: "❌ Cancel", callback_data: "cancel" }]]
+      );
+    }
+
+    if (state?.mode === "wait_b2_bucket" && text && !text.startsWith("/")) {
+      await deleteMsg(chatId, msgId);
       const newAcc = {
         name: `B2_${b2Accounts.length + 1}`,
-        keyId: parts[0],
-        appKey: parts[1],
-        bucket: parts[2],
+        keyId: state.keyId,
+        appKey: state.appKey,
+        bucket: text,
       };
 
       await updateOrSend(chatId, state, "⏳ <b>Verifying B2 credentials...</b>");
       const check = await checkAccountStorage(newAcc);
       if (!check.ok) {
+        userState.set(chatId, { mode: "wait_b2_key_id", promptMsgId: state.promptMsgId });
         return updateOrSend(
           chatId,
           state,
-          `❌ <b>Verification Failed:</b> ${esc(check.error)}\n\nKeys & Bucket name check chesi malli pampu:`,
+          `❌ <b>Verification Failed:</b> ${esc(check.error)}\n\n` +
+            "Keys & Bucket name check chesi malli <b>Step 1/3 (Key ID)</b> nunchi pampu:",
           [[{ text: "⬅️ Back", callback_data: "cancel" }]]
         );
       }
@@ -706,11 +717,12 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         `✅ <b>${newAcc.name} Connected & Saved!</b>\n\n` +
           `🪣 Bucket: <code>${esc(newAcc.bucket)}</code>\n` +
           `📊 Used: <b>${check.usedGB} GB</b> | Free: <b>${check.freeGB} GB</b>\n` +
-          `🔒 Keys encrypted & message deleted.`,
+          `🔒 Keys encrypted & messages deleted.`,
         MAIN_MENU_BTN
       );
     }
 
+    // --- Media Handling ---
     const media = msg.video || msg.document || msg.audio;
     if (media) {
       const fileName = media.file_name || "Movie.mkv";
