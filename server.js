@@ -1,5 +1,6 @@
 import express from "express";
 import fetch from "node-fetch";
+import crypto from "crypto";
 
 const app = express();
 app.use(express.json());
@@ -12,12 +13,15 @@ const EXTRACT_WORKFLOW = process.env.WORKFLOW_FILE || "extract-audio.yml";
 const B2_WORKFLOW = "upload-b2.yml";
 const ADMIN_ID = process.env.ADMIN_ID;
 const B2_LIMIT_GB = 9.8; // 10 GB free limit with 200 MB safety buffer
+const ACCOUNTS_FILE = ".b2_accounts.enc";
 
 const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const userState = new Map();
 const jobQueue = [];
 let isProcessing = false;
 let currentJob = null;
+let b2Accounts = [];
+let accountsSha = null;
 
 function esc(str = "") {
   return String(str)
@@ -26,20 +30,84 @@ function esc(str = "") {
     .replace(/>/g, "&gt;");
 }
 
-// Automatically loads B2_1, B2_2, B2_3... from Render Environment Variables
-function getB2Accounts() {
-  return Object.keys(process.env)
-    .filter((k) => /^B2_\d+$/i.test(k))
-    .sort((a, b) => parseInt(a.split("_")[1]) - parseInt(b.split("_")[1]))
-    .map((k) => {
-      const parts = (process.env[k] || "").split("|").map((s) => s.trim());
-      if (parts.length !== 3) return null;
-      return { name: k.toUpperCase(), keyId: parts[0], appKey: parts[1], bucket: parts[2] };
-    })
-    .filter(Boolean);
+// --- AES-256-GCM Encryption (using BOT_TOKEN as key) ---
+function getEncKey() {
+  return crypto.createHash("sha256").update(BOT_TOKEN || "default_secret").digest();
 }
 
-// Live storage check via Backblaze B2 Native API
+function encryptData(obj) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", getEncKey(), iv);
+  let enc = cipher.update(JSON.stringify(obj), "utf8", "hex");
+  enc += cipher.final("hex");
+  const tag = cipher.getAuthTag().toString("hex");
+  return `${iv.toString("hex")}:${tag}:${enc}`;
+}
+
+function decryptData(payload) {
+  const [ivHex, tagHex, encHex] = payload.trim().split(":");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", getEncKey(), Buffer.from(ivHex, "hex"));
+  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+  let dec = decipher.update(encHex, "hex", "utf8");
+  dec += decipher.final("utf8");
+  return JSON.parse(dec);
+}
+
+// --- Load & Save B2 Accounts in GitHub (Persistent across Render restarts) ---
+async function loadB2Accounts() {
+  try {
+    const res = await fetch(
+      `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${ACCOUNTS_FILE}`,
+      {
+        headers: {
+          Authorization: `Bearer ${GITHUB_TOKEN}`,
+          Accept: "application/vnd.github+json",
+        },
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      accountsSha = data.sha;
+      const raw = Buffer.from(data.content, "base64").toString("utf8");
+      b2Accounts = decryptData(raw);
+      console.log(`Loaded ${b2Accounts.length} B2 account(s) from GitHub.`);
+    } else {
+      b2Accounts = [];
+      accountsSha = null;
+    }
+  } catch (err) {
+    console.error("Load B2 Accounts Error:", err.message);
+  }
+}
+
+async function saveB2Accounts() {
+  const encrypted = encryptData(b2Accounts);
+  const body = {
+    message: "Update encrypted B2 accounts",
+    content: Buffer.from(encrypted, "utf8").toString("base64"),
+    ...(accountsSha ? { sha: accountsSha } : {}),
+  };
+  const res = await fetch(
+    `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${ACCOUNTS_FILE}`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${GITHUB_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    }
+  );
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`GitHub Save Error: ${errText}`);
+  }
+  const data = await res.json();
+  accountsSha = data.content?.sha || accountsSha;
+}
+
+// --- Live B2 Storage Check ---
 async function checkAccountStorage(acc) {
   try {
     const authStr = Buffer.from(`${acc.keyId}:${acc.appKey}`).toString("base64");
@@ -83,6 +151,7 @@ async function checkAccountStorage(acc) {
   }
 }
 
+// --- Telegram Helpers ---
 async function tgCall(method, payload) {
   const res = await fetch(`${TG_API}/${method}`, {
     method: "POST",
@@ -109,6 +178,10 @@ function editMsg(chatId, messageId, text, buttons = null) {
   return tgCall("editMessageText", payload);
 }
 
+function deleteMsg(chatId, messageId) {
+  return tgCall("deleteMessage", { chat_id: chatId, message_id: messageId });
+}
+
 async function updateOrSend(chatId, state, text, buttons = null) {
   if (state?.promptMsgId) {
     const res = await editMsg(chatId, state.promptMsgId, text, buttons);
@@ -125,6 +198,7 @@ function answerCallback(callbackQueryId, text = "") {
   return tgCall("answerCallbackQuery", { callback_query_id: callbackQueryId, text });
 }
 
+// --- GitHub Actions Helpers ---
 async function triggerWorkflow(workflowFile, inputs) {
   const res = await fetch(
     `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${workflowFile}/dispatches`,
@@ -146,14 +220,12 @@ async function triggerWorkflow(workflowFile, inputs) {
   return { ok: true };
 }
 
-// Cancel all active (in_progress / queued) GitHub Actions runs
 async function cancelRunningWorkflows() {
   let cancelledCount = 0;
   const headers = {
     Authorization: `Bearer ${GITHUB_TOKEN}`,
     Accept: "application/vnd.github+json",
   };
-
   for (const status of ["in_progress", "queued"]) {
     const res = await fetch(
       `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs?status=${status}`,
@@ -172,7 +244,6 @@ async function cancelRunningWorkflows() {
   return cancelledCount;
 }
 
-// Full Cancel: clears state + queue + stops running GitHub Actions jobs
 async function cancelAllJobs(chatId, msgId = null) {
   userState.delete(chatId);
   const clearedQueue = jobQueue.length;
@@ -191,7 +262,7 @@ async function cancelAllJobs(chatId, msgId = null) {
   return sendMsg(chatId, txt, MAIN_MENU_BTN);
 }
 
-// Auto-Queue Processor with Live B2 Storage Routing
+// --- Auto-Queue Processor ---
 async function processQueue() {
   if (isProcessing || jobQueue.length === 0) return;
 
@@ -200,18 +271,18 @@ async function processQueue() {
   currentJob = job;
 
   try {
-    const accounts = getB2Accounts();
-    if (accounts.length === 0) {
-      await sendMsg(job.chatId, "❌ Render lo <code>B2_1</code>, <code>B2_2</code> accounts emi add cheyyaledu!");
+    if (b2Accounts.length === 0) await loadB2Accounts();
+    if (b2Accounts.length === 0) {
+      await sendMsg(job.chatId, "❌ B2 accounts emi add cheyyaledu! Mundhu <b>➕ Add B2</b> click chesi account add chey.", MAIN_MENU_BTN);
       isProcessing = false;
       currentJob = null;
       return processQueue();
     }
 
     const hdGB = job.fileSize / 1024 ** 3;
-    const neededGB = Number((hdGB * 1.45).toFixed(2)); // HD + ~45% for 480p DataSaver
+    const neededGB = Number((hdGB * 1.45).toFixed(2));
 
-    const statuses = await Promise.all(accounts.map(checkAccountStorage));
+    const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
     const selected = statuses.find((a) => a.ok && a.freeGB >= neededGB);
 
     if (!selected) {
@@ -229,7 +300,7 @@ async function processQueue() {
           `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
           `📦 Space Needed: <b>~${neededGB} GB</b> (HD + 480p)\n\n` +
           `${summary}\n\n` +
-          `👉 Render lo kotha <code>B2_${accounts.length + 1}</code> account add chey.`
+          `👉 Kotha B2 account add cheyyadaniki <b>/addb2</b> click chey.`
       );
       isProcessing = false;
       currentJob = null;
@@ -273,6 +344,7 @@ async function processQueue() {
   }
 }
 
+// --- UI Templates ---
 const MAIN_MENU_TEXT =
   "🎬 <b>JJ Audio & Smart B2 Bot Ready!</b>\n\nKindha unna option select chey:";
 const MAIN_MENU_BTN = [
@@ -281,6 +353,10 @@ const MAIN_MENU_BTN = [
   [
     { text: "📊 B2 Storage", callback_data: "check_storage" },
     { text: "📋 Queue Status", callback_data: "check_queue" },
+  ],
+  [
+    { text: "➕ Add B2", callback_data: "add_b2" },
+    { text: "🗑 Manage B2", callback_data: "manage_b2" },
   ],
 ];
 
@@ -304,11 +380,32 @@ function getAudioStepUI(state) {
   return { text, buttons: [row1, row2] };
 }
 
+function getManageB2UI() {
+  if (!b2Accounts.length) {
+    return {
+      text: "📭 <b>No B2 Accounts Connected.</b>\n\nAccount add cheyyadaniki <b>➕ Add B2</b> click chey.",
+      buttons: [
+        [{ text: "➕ Add B2", callback_data: "add_b2" }],
+        [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
+      ],
+    };
+  }
+  const buttons = b2Accounts.map((a, idx) => [
+    { text: `🗑 Delete ${a.name} (${a.bucket})`, callback_data: `del_b2_${idx}` },
+  ]);
+  buttons.push([{ text: "➕ Add New B2", callback_data: "add_b2" }]);
+  buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
+  return {
+    text: `⚙️ <b>Manage B2 Accounts (${b2Accounts.length})</b>\n\nDelete cheyyalsina account click chey:`,
+    buttons,
+  };
+}
+
+// --- Routes ---
 app.get("/", (req, res) => {
-  res.json({ status: "ok", queued: jobQueue.length, active: isProcessing });
+  res.json({ status: "ok", accounts: b2Accounts.length, queued: jobQueue.length, active: isProcessing });
 });
 
-// GitHub Actions pings this when a movie finishes to trigger the next one in queue
 app.post(`/job-done/${BOT_TOKEN}`, (req, res) => {
   res.sendStatus(200);
   isProcessing = false;
@@ -345,15 +442,46 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return cancelAllJobs(chatId, msgId);
       }
 
+      if (data === "add_b2") {
+        userState.set(chatId, { mode: "wait_add_b2", promptMsgId: msgId });
+        return editMsg(
+          chatId,
+          msgId,
+          "➕ <b>Add New Backblaze B2 Account</b>\n\n" +
+            "Ee format lo details pampu:\n" +
+            "<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>\n\n" +
+            "<i>(Security kosam nee message ventane auto-delete avuthundi & keys encrypted ga save avuthayi)</i>",
+          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+        );
+      }
+
+      if (data === "manage_b2") {
+        if (!b2Accounts.length) await loadB2Accounts();
+        const ui = getManageB2UI();
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data.startsWith("del_b2_")) {
+        const idx = parseInt(data.replace("del_b2_", ""), 10);
+        if (!isNaN(idx) && b2Accounts[idx]) {
+          b2Accounts.splice(idx, 1);
+          b2Accounts.forEach((a, i) => (a.name = `B2_${i + 1}`));
+          await saveB2Accounts();
+        }
+        const ui = getManageB2UI();
+        return editMsg(chatId, msgId, "✅ <b>Account Deleted!</b>\n\n" + ui.text, ui.buttons);
+      }
+
       if (data === "check_storage") {
-        const accounts = getB2Accounts();
-        if (!accounts.length) {
-          return editMsg(chatId, msgId, "❌ No B2 accounts found in Render (<code>B2_1</code>, <code>B2_2</code>...).", [
+        if (!b2Accounts.length) await loadB2Accounts();
+        if (!b2Accounts.length) {
+          return editMsg(chatId, msgId, "❌ No B2 accounts connected yet.", [
+            [{ text: "➕ Add B2", callback_data: "add_b2" }],
             [{ text: "⬅️ Back", callback_data: "cancel" }],
           ]);
         }
         await editMsg(chatId, msgId, "⏳ <b>Checking live B2 storage...</b>");
-        const statuses = await Promise.all(accounts.map(checkAccountStorage));
+        const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
         const lines = statuses.map((a) => {
           if (!a.ok) return `• <b>${a.name}</b>: ❌ ${esc(a.error)}`;
           const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
@@ -362,7 +490,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `📊 <b>Live B2 Storage (${accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
+          `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
           [
             [{ text: "🔄 Refresh", callback_data: "check_storage" }],
             [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
@@ -461,6 +589,19 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return cancelAllJobs(chatId, waitMsg?.result?.message_id);
     }
 
+    if (text === "/addb2") {
+      const sent = await sendMsg(
+        chatId,
+        "➕ <b>Add New Backblaze B2 Account</b>\n\n" +
+          "Ee format lo details pampu:\n" +
+          "<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>\n\n" +
+          "<i>(Auto-delete avuthundi & encrypted ga save avuthundi)</i>",
+        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+      );
+      userState.set(chatId, { mode: "wait_add_b2", promptMsgId: sent?.result?.message_id });
+      return;
+    }
+
     if (text === "/extract") {
       const sent = await sendMsg(
         chatId,
@@ -482,12 +623,12 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     }
 
     if (text === "/storage") {
-      const accounts = getB2Accounts();
-      if (!accounts.length) {
-        return sendMsg(chatId, "❌ No B2 accounts found in Render (<code>B2_1</code>, <code>B2_2</code>...).");
+      if (!b2Accounts.length) await loadB2Accounts();
+      if (!b2Accounts.length) {
+        return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
       }
       const wait = await sendMsg(chatId, "⏳ <b>Checking live B2 storage...</b>");
-      const statuses = await Promise.all(accounts.map(checkAccountStorage));
+      const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
       const lines = statuses.map((a) => {
         if (!a.ok) return `• <b>${a.name}</b>: ❌ ${esc(a.error)}`;
         const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
@@ -496,7 +637,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return editMsg(
         chatId,
         wait?.result?.message_id,
-        `📊 <b>Live B2 Storage (${accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
+        `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
         [
           [{ text: "🔄 Refresh", callback_data: "check_storage" }],
           [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
@@ -523,8 +664,54 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     }
 
     const state = userState.get(chatId);
-    const media = msg.video || msg.document || msg.audio;
 
+    // Handle Adding New B2 Account directly in Bot
+    if (state?.mode === "wait_add_b2" && text && !text.startsWith("/")) {
+      await deleteMsg(chatId, msgId);
+      const parts = text.split("|").map((s) => s.trim());
+      if (parts.length !== 3) {
+        return updateOrSend(
+          chatId,
+          state,
+          "❌ <b>Wrong format!</b> Ila pampu:\n<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>",
+          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+        );
+      }
+
+      const newAcc = {
+        name: `B2_${b2Accounts.length + 1}`,
+        keyId: parts[0],
+        appKey: parts[1],
+        bucket: parts[2],
+      };
+
+      await updateOrSend(chatId, state, "⏳ <b>Verifying B2 credentials...</b>");
+      const check = await checkAccountStorage(newAcc);
+      if (!check.ok) {
+        return updateOrSend(
+          chatId,
+          state,
+          `❌ <b>Verification Failed:</b> ${esc(check.error)}\n\nKeys & Bucket name check chesi malli pampu:`,
+          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+        );
+      }
+
+      b2Accounts.push(newAcc);
+      await saveB2Accounts();
+      userState.delete(chatId);
+
+      return updateOrSend(
+        chatId,
+        state,
+        `✅ <b>${newAcc.name} Connected & Saved!</b>\n\n` +
+          `🪣 Bucket: <code>${esc(newAcc.bucket)}</code>\n` +
+          `📊 Used: <b>${check.usedGB} GB</b> | Free: <b>${check.freeGB} GB</b>\n` +
+          `🔒 Keys encrypted & message deleted.`,
+        MAIN_MENU_BTN
+      );
+    }
+
+    const media = msg.video || msg.document || msg.audio;
     if (media) {
       const fileName = media.file_name || "Movie.mkv";
       const fileSize = media.file_size || 0;
@@ -585,4 +772,6 @@ app.get("/set-webhook", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Bot listening on port ${PORT}`));
+loadB2Accounts().then(() => {
+  app.listen(PORT, () => console.log(`Bot listening on port ${PORT}`));
+});
