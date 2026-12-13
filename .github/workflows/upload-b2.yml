@@ -1,0 +1,132 @@
+name: Telegram to Backblaze B2 Uploader
+
+on:
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        required: true
+      message_id:
+        required: true
+      movie_title:
+        required: true
+      b2_key_id:
+        required: true
+      b2_app_key:
+        required: true
+      b2_bucket:
+        required: true
+
+jobs:
+  upload-to-b2:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mask Temporary B2 Keys
+        run: |
+          echo "::add-mask::${{ inputs.b2_key_id }}"
+          echo "::add-mask::${{ inputs.b2_app_key }}"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-telethon-b2
+
+      - name: Install dependencies
+        run: pip install -q telethon cryptg FastTelethonhelper b2sdk
+
+      - name: Download from Telegram & Upload to B2
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          SRC_CHAT_ID: ${{ inputs.chat_id }}
+          SRC_MSG_ID: ${{ inputs.message_id }}
+          MOVIE_TITLE: ${{ inputs.movie_title }}
+          B2_KEY_ID: ${{ inputs.b2_key_id }}
+          B2_APP_KEY: ${{ inputs.b2_app_key }}
+          B2_BUCKET: ${{ inputs.b2_bucket }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, time, asyncio
+          from telethon import TelegramClient
+          from FastTelethonhelper import fast_download
+          from b2sdk.v2 import InMemoryAccountInfo, B2Api
+
+          API_ID = int(os.environ["TG_API_ID"])
+          API_HASH = os.environ["TG_API_HASH"]
+          BOT_TOKEN = os.environ["BOT_TOKEN"]
+          SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
+          SRC_MSG_ID = int(os.environ["SRC_MSG_ID"])
+          RAW_TITLE = os.environ["MOVIE_TITLE"]
+
+          B2_KEY_ID = os.environ["B2_KEY_ID"].strip()
+          B2_APP_KEY = os.environ["B2_APP_KEY"].strip()
+          B2_BUCKET = os.environ["B2_BUCKET"].strip()
+
+          async def main():
+              t0 = time.time()
+              client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+              status_msg = await client.send_message(
+                  SRC_CHAT_ID,
+                  f"⚡ **B2 Upload Workflow Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
+              )
+
+              try:
+                  msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
+                  if not msg or not msg.media:
+                      await status_msg.edit("❌ File dorakaledu.")
+                      return
+
+                  file_size = getattr(msg.file, "size", 0) or 0
+                  if file_size > 4 * 1024 * 1024 * 1024:
+                      gb = round(file_size / (1024 ** 3), 2)
+                      await status_msg.edit(f"❌ File too large ({gb} GB). Max 4 GB matrame.")
+                      return
+
+                  # 1. Fast Download from Telegram
+                  await status_msg.edit(f"⬇️ **Downloading from Telegram...**\n🎬 `{RAW_TITLE}`")
+                  local_file = await fast_download(
+                      client, msg, reply=status_msg, download_folder="./"
+                  )
+
+                  # 2. Connect & Upload to Backblaze B2
+                  size_gb = round(os.path.getsize(local_file) / (1024 ** 3), 2)
+                  await status_msg.edit(
+                      f"☁️ **Uploading to Backblaze B2...**\n"
+                      f"🪣 Bucket: `{B2_BUCKET}`\n"
+                      f"📦 Size: `{size_gb} GB`\n\n"
+                      f"⏳ Please wait..."
+                  )
+
+                  info = InMemoryAccountInfo()
+                  b2_api = B2Api(info)
+                  b2_api.authorize_account("production", B2_KEY_ID, B2_APP_KEY)
+                  bucket = b2_api.get_bucket_by_name(B2_BUCKET)
+
+                  clean_name = re.sub(r'[\\/*?:"<>|]', "", os.path.basename(local_file)).strip()
+                  bucket.upload_local_file(local_file=local_file, file_name=clean_name)
+
+                  if os.path.exists(local_file):
+                      os.remove(local_file)
+
+                  total_time = round(time.time() - t0, 1)
+                  await status_msg.edit(
+                      f"✅ **B2 Upload Done in {total_time}s!**\n"
+                      f"🎬 `{clean_name}`\n"
+                      f"🪣 **Bucket:** `{B2_BUCKET}`\n"
+                      f"📦 **Size:** `{size_gb} GB`\n\n"
+                      f"🔒 Temporary B2 keys cleared."
+                  )
+              except Exception as e:
+                  await status_msg.edit(f"❌ **B2 Error:** `{e}`")
+                  raise
+              finally:
+                  await client.disconnect()
+
+          asyncio.run(main())
+          EOF
