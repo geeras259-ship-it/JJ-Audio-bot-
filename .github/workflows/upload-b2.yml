@@ -61,7 +61,7 @@ jobs:
           import os, re, json, time, asyncio, subprocess
           from telethon import TelegramClient
           from FastTelethonhelper import fast_download
-          from b2sdk.v2 import InMemoryAccountInfo, B2Api
+          from b2sdk.v2 import InMemoryAccountInfo, B2Api, AbstractProgressListener
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -178,10 +178,8 @@ jobs:
                   for a_path, _, _, _ in custom_audios:
                       cmd += ["-i", a_path]
 
-                  # Map video
                   cmd += ["-map", "0:v:0"]
 
-                  # Map audio (custom audios OR original movie audios)
                   audio_meta = []
                   if custom_audios:
                       for i, (_, iso, lang_name, desc) in enumerate(custom_audios):
@@ -202,21 +200,15 @@ jobs:
                                   iso, lang_name = title_langs[i] if i < len(title_langs) else ("und", f"Track {i+1}")
                           audio_meta.append((iso, lang_name, format_audio_desc(st)))
 
-                  # Map subtitles
                   cmd += ["-map", "0:s?"]
-
-                  # Strip ALL old promo metadata
                   cmd += ["-map_metadata", "-1", "-c:v", "copy", "-c:a", "copy"]
 
-                  # Handle subtitle codecs safely for MKV
                   for i, st in enumerate(sub_streams):
                       s_codec = (st.get("codec_name") or "").lower()
                       cmd += [f"-c:s:{i}", "srt" if s_codec == "mov_text" else "copy"]
 
-                  # Set clean container title
                   cmd += ["-metadata", f"title={CLEAN_TITLE}"]
 
-                  # Set clean audio track metadata: "Movie Name - Language (Codec Ch)"
                   for i, (iso, lang_name, desc) in enumerate(audio_meta):
                       track_label = f"{CLEAN_TITLE} - {lang_name} ({desc})" if desc else f"{CLEAN_TITLE} - {lang_name}"
                       cmd += [
@@ -224,7 +216,6 @@ jobs:
                           f"-metadata:s:a:{i}", f"title={track_label}"
                       ]
 
-                  # Set clean subtitle track metadata: "Movie Name - Language Subtitle"
                   for i, st in enumerate(sub_streams):
                       tags = st.get("tags", {}) or {}
                       code = (tags.get("language") or "").lower()
@@ -242,17 +233,59 @@ jobs:
                   cmd.append(out_mkv)
                   subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                  # Free disk space before B2 upload
                   if os.path.exists(movie_file):
                       os.remove(movie_file)
                   for a_path, _, _, _ in custom_audios:
                       if os.path.exists(a_path):
                           os.remove(a_path)
 
-                  # 4. Upload to Backblaze B2
-                  size_gb = round(os.path.getsize(out_mkv) / (1024 ** 3), 2)
+                  # 4. Upload to Backblaze B2 with Live Progress & Rate-Limit Retry
+                  total_bytes = os.path.getsize(out_mkv)
+                  size_gb = round(total_bytes / (1024 ** 3), 2)
+                  loop = asyncio.get_running_loop()
+
+                  class TelegramB2Progress(AbstractProgressListener):
+                      def __init__(self):
+                          super().__init__()
+                          self.total = total_bytes
+                          self.start_time = time.time()
+                          self.last_update = 0
+
+                      def set_total_bytes(self, total_byte_count):
+                          if total_byte_count:
+                              self.total = total_byte_count
+
+                      def bytes_completed(self, byte_count):
+                          now = time.time()
+                          if now - self.last_update < 4 and byte_count < self.total:
+                              return
+                          self.last_update = now
+                          pct = min((byte_count / self.total) * 100, 100) if self.total else 0
+                          done_gb = byte_count / (1024 ** 3)
+                          elapsed = max(now - self.start_time, 0.1)
+                          speed_mb = (byte_count / (1024 * 1024)) / elapsed
+                          filled = int(pct // 10)
+                          bar = "█" * filled + "░" * (10 - filled)
+                          text = (
+                              f"☁️ **Uploading to Backblaze B2...**\n"
+                              f"🎬 `{out_name}`\n"
+                              f"🪣 Bucket: `{B2_BUCKET}`\n\n"
+                              f"`[{bar}]` **{pct:.1f}%**\n"
+                              f"📦 `{done_gb:.2f} GB / {size_gb} GB` • ⚡ `{speed_mb:.1f} MB/s`"
+                          )
+                          asyncio.run_coroutine_threadsafe(self._safe_edit(text), loop)
+
+                      async def _safe_edit(self, text):
+                          try:
+                              await status_msg.edit(text)
+                          except Exception:
+                              pass
+
+                      def close(self):
+                          pass
+
                   await status_msg.edit(
-                      f"☁️ **Uploading to Backblaze B2...**\n"
+                      f"☁️ **Starting B2 Upload...**\n"
                       f"🎬 `{out_name}`\n"
                       f"🪣 Bucket: `{B2_BUCKET}`\n"
                       f"📦 Size: `{size_gb} GB`"
@@ -262,7 +295,28 @@ jobs:
                   b2_api = B2Api(info)
                   b2_api.authorize_account("production", B2_KEY_ID, B2_APP_KEY)
                   bucket = b2_api.get_bucket_by_name(B2_BUCKET)
-                  bucket.upload_local_file(local_file=out_mkv, file_name=out_name)
+
+                  # Limit parallel threads to avoid B2 429 Too Many Requests
+                  b2_api.services.upload_manager.set_thread_pool_size(2)
+
+                  listener = TelegramB2Progress()
+                  for attempt in range(3):
+                      try:
+                          await asyncio.to_thread(
+                              bucket.upload_local_file,
+                              local_file=out_mkv,
+                              file_name=out_name,
+                              progress_listener=listener
+                          )
+                          break
+                      except Exception as up_err:
+                          if "Too many requests" in str(up_err) and attempt < 2:
+                              await status_msg.edit(
+                                  f"⏳ B2 rate limit hit, retrying in 15s (Attempt {attempt+2}/3)..."
+                              )
+                              await asyncio.sleep(15)
+                          else:
+                              raise
 
                   if os.path.exists(out_mkv):
                       os.remove(out_mkv)
