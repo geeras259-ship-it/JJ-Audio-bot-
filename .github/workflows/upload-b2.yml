@@ -321,11 +321,11 @@ jobs:
                   # 4. Upload Main HD File to B2
                   hd_size_gb = await upload_to_b2(bucket, out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
 
-                  # 5. Convert to 480p Data Saver (Same Original Dolby Audio + Clean Subtitles)
+                  # 5. Convert to Compact 480p Data Saver (Dolby Audio Copy)
                   await status_msg.edit(
-                      f"🎞 **Step 2/3: Converting to 480p Data Saver...**\n"
+                      f"🎞 **Step 2/3: Converting to Compact 480p Data Saver...**\n"
                       f"🎬 `{CLEAN_TITLE}`\n"
-                      f"🎧 Audio: Original Copy (Dolby/Uncompressed)\n\n"
+                      f"🎧 Audio: Dolby Original Copy • 📦 Low Size Mode\n\n"
                       f"⏳ Idi 10–15 mins pattachu, please wait..."
                   )
                   out_480_name = f"{SAFE_FILE_TITLE} - 480p DataSaver.mkv"
@@ -333,9 +333,12 @@ jobs:
 
                   cmd_480 = [
                       "ffmpeg", "-y", "-i", out_mkv,
-                      "-map", "0", "-map_metadata", "0",
+                      "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+                      "-map_metadata", "0",
                       "-vf", "scale=-2:480",
-                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                      "-c:v", "libx264", "-preset", "medium", "-crf", "28",
+                      "-maxrate", "750k", "-bufsize", "1500k",
+                      "-pix_fmt", "yuv420p",
                       "-c:a", "copy",
                       "-c:s", "copy",
                       out_480_mkv
@@ -359,7 +362,7 @@ jobs:
                       f"✅ **Both Files Uploaded to B2 in {total_time}s!**\n\n"
                       f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
                       f"📱 **Data Saver:** `{out_480_name}` ({sd_size_gb} GB)\n"
-                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (Original Copy)\n"
+                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (Dolby Original Copy)\n"
                       f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
                       f"🪣 **Bucket:** `{B2_BUCKET}`\n\n"
                       f"🔒 Temporary B2 keys cleared."
