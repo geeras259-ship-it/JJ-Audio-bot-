@@ -17,6 +17,9 @@ on:
         required: true
       b2_bucket:
         required: true
+      callback_url:
+        required: false
+        default: ""
 
 jobs:
   upload-to-b2:
@@ -58,9 +61,10 @@ jobs:
           B2_KEY_ID: ${{ inputs.b2_key_id }}
           B2_APP_KEY: ${{ inputs.b2_app_key }}
           B2_BUCKET: ${{ inputs.b2_bucket }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
         run: |
           python3 - <<'EOF'
-          import os, re, json, time, asyncio, subprocess
+          import os, re, json, time, asyncio, subprocess, urllib.request
           from telethon import TelegramClient
           from FastTelethonhelper import fast_download
 
@@ -357,6 +361,13 @@ jobs:
                   raise
               finally:
                   await client.disconnect()
+                  cb_url = os.environ.get("CALLBACK_URL", "").strip()
+                  if cb_url:
+                      try:
+                          req = urllib.request.Request(cb_url, method="POST")
+                          urllib.request.urlopen(req, timeout=15)
+                      except Exception:
+                          pass
 
           asyncio.run(main())
           EOF
