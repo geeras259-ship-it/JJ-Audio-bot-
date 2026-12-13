@@ -1,4 +1,4 @@
-name: Telegram to Backblaze B2 (Clean Metadata + Optional Audio Mux)
+name: Telegram to Backblaze B2 (HD + 480p Data Saver)
 
 on:
   workflow_dispatch:
@@ -44,7 +44,7 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: Download, Clean Metadata, Optional Mux & Upload to B2
+      - name: Download, Clean, Convert 480p & Upload Both to B2
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -120,11 +120,82 @@ jobs:
               parts = [p for p in [codec, ch_str] if p]
               return " ".join(parts)
 
+          async def upload_to_b2(bucket, local_path, file_name, label, status_msg):
+              total_bytes = os.path.getsize(local_path)
+              size_gb = round(total_bytes / (1024 ** 3), 2)
+              loop = asyncio.get_running_loop()
+
+              class TelegramB2Progress(AbstractProgressListener):
+                  def __init__(self):
+                      super().__init__()
+                      self.total = total_bytes
+                      self.start_time = time.time()
+                      self.last_update = 0
+
+                  def set_total_bytes(self, total_byte_count):
+                      if total_byte_count:
+                          self.total = total_byte_count
+
+                  def bytes_completed(self, byte_count):
+                      now = time.time()
+                      if now - self.last_update < 4 and byte_count < self.total:
+                          return
+                      self.last_update = now
+                      pct = min((byte_count / self.total) * 100, 100) if self.total else 0
+                      done_gb = byte_count / (1024 ** 3)
+                      elapsed = max(now - self.start_time, 0.1)
+                      speed_mb = (byte_count / (1024 * 1024)) / elapsed
+                      filled = int(pct // 10)
+                      bar = "█" * filled + "░" * (10 - filled)
+                      text = (
+                          f"☁️ **Uploading {label} to B2...**\n"
+                          f"🎬 `{file_name}`\n"
+                          f"🪣 Bucket: `{B2_BUCKET}`\n\n"
+                          f"`[{bar}]` **{pct:.1f}%**\n"
+                          f"📦 `{done_gb:.2f} GB / {size_gb} GB` • ⚡ `{speed_mb:.1f} MB/s`"
+                      )
+                      asyncio.run_coroutine_threadsafe(self._safe_edit(text), loop)
+
+                  async def _safe_edit(self, text):
+                      try:
+                          await status_msg.edit(text)
+                      except Exception:
+                          pass
+
+                  def close(self):
+                      pass
+
+              await status_msg.edit(
+                  f"☁️ **Starting {label} Upload to B2...**\n"
+                  f"🎬 `{file_name}`\n"
+                  f"🪣 Bucket: `{B2_BUCKET}`\n"
+                  f"📦 Size: `{size_gb} GB`"
+              )
+
+              listener = TelegramB2Progress()
+              for attempt in range(3):
+                  try:
+                      await asyncio.to_thread(
+                          bucket.upload_local_file,
+                          local_file=local_path,
+                          file_name=file_name,
+                          progress_listener=listener
+                      )
+                      return size_gb
+                  except Exception as up_err:
+                      if "Too many requests" in str(up_err) and attempt < 2:
+                          await status_msg.edit(
+                              f"⏳ B2 rate limit hit ({label}), retrying in 15s (Attempt {attempt+2}/3)..."
+                          )
+                          await asyncio.sleep(15)
+                      else:
+                          raise
+
           async def main():
               t0 = time.time()
               os.makedirs("work", exist_ok=True)
               client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
-              mode_txt = f"Mux ({len(AUDIO_MSG_IDS)} audio) + B2" if AUDIO_MSG_IDS else "Clean Metadata + B2"
+              mode_txt = f"Mux ({len(AUDIO_MSG_IDS)} audio) + 480p + B2" if AUDIO_MSG_IDS else "HD + 480p Data Saver + B2"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
                   f"⚡ **Workflow Started ({mode_txt})**\n🎬 `{CLEAN_TITLE}`\n\n⏳ Connecting to Telegram..."
@@ -169,8 +240,8 @@ jobs:
                           desc = format_audio_desc(a_st)
                           custom_audios.append((a_path, iso, lang_name, desc))
 
-                  # 3. Clean Metadata & Remux
-                  await status_msg.edit(f"⚙️ **Cleaning Metadata & Remuxing...**\n🎬 `{CLEAN_TITLE}`")
+                  # 3. Clean Metadata & Remux Main HD File
+                  await status_msg.edit(f"⚙️ **Step 1/3: Cleaning Metadata & Remuxing HD...**\n🎬 `{CLEAN_TITLE}`")
                   out_name = f"{SAFE_FILE_TITLE}.mkv"
                   out_mkv = f"work/{out_name}"
 
@@ -233,102 +304,64 @@ jobs:
                   cmd.append(out_mkv)
                   subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+                  # Remove raw downloaded files to save disk space
                   if os.path.exists(movie_file):
                       os.remove(movie_file)
                   for a_path, _, _, _ in custom_audios:
                       if os.path.exists(a_path):
                           os.remove(a_path)
 
-                  # 4. Upload to Backblaze B2 with Live Progress & Rate-Limit Retry
-                  total_bytes = os.path.getsize(out_mkv)
-                  size_gb = round(total_bytes / (1024 ** 3), 2)
-                  loop = asyncio.get_running_loop()
-
-                  class TelegramB2Progress(AbstractProgressListener):
-                      def __init__(self):
-                          super().__init__()
-                          self.total = total_bytes
-                          self.start_time = time.time()
-                          self.last_update = 0
-
-                      def set_total_bytes(self, total_byte_count):
-                          if total_byte_count:
-                              self.total = total_byte_count
-
-                      def bytes_completed(self, byte_count):
-                          now = time.time()
-                          if now - self.last_update < 4 and byte_count < self.total:
-                              return
-                          self.last_update = now
-                          pct = min((byte_count / self.total) * 100, 100) if self.total else 0
-                          done_gb = byte_count / (1024 ** 3)
-                          elapsed = max(now - self.start_time, 0.1)
-                          speed_mb = (byte_count / (1024 * 1024)) / elapsed
-                          filled = int(pct // 10)
-                          bar = "█" * filled + "░" * (10 - filled)
-                          text = (
-                              f"☁️ **Uploading to Backblaze B2...**\n"
-                              f"🎬 `{out_name}`\n"
-                              f"🪣 Bucket: `{B2_BUCKET}`\n\n"
-                              f"`[{bar}]` **{pct:.1f}%**\n"
-                              f"📦 `{done_gb:.2f} GB / {size_gb} GB` • ⚡ `{speed_mb:.1f} MB/s`"
-                          )
-                          asyncio.run_coroutine_threadsafe(self._safe_edit(text), loop)
-
-                      async def _safe_edit(self, text):
-                          try:
-                              await status_msg.edit(text)
-                          except Exception:
-                              pass
-
-                      def close(self):
-                          pass
-
-                  await status_msg.edit(
-                      f"☁️ **Starting B2 Upload...**\n"
-                      f"🎬 `{out_name}`\n"
-                      f"🪣 Bucket: `{B2_BUCKET}`\n"
-                      f"📦 Size: `{size_gb} GB`"
-                  )
-
+                  # Authorize Backblaze B2
                   info = InMemoryAccountInfo()
                   b2_api = B2Api(info)
                   b2_api.authorize_account("production", B2_KEY_ID, B2_APP_KEY)
                   bucket = b2_api.get_bucket_by_name(B2_BUCKET)
-
-                  # Limit parallel threads to avoid B2 429 Too Many Requests
                   b2_api.services.upload_manager.set_thread_pool_size(2)
 
-                  listener = TelegramB2Progress()
-                  for attempt in range(3):
-                      try:
-                          await asyncio.to_thread(
-                              bucket.upload_local_file,
-                              local_file=out_mkv,
-                              file_name=out_name,
-                              progress_listener=listener
-                          )
-                          break
-                      except Exception as up_err:
-                          if "Too many requests" in str(up_err) and attempt < 2:
-                              await status_msg.edit(
-                                  f"⏳ B2 rate limit hit, retrying in 15s (Attempt {attempt+2}/3)..."
-                              )
-                              await asyncio.sleep(15)
-                          else:
-                              raise
+                  # 4. Upload Main HD File to B2
+                  hd_size_gb = await upload_to_b2(bucket, out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
 
+                  # 5. Convert to 480p Data Saver (Same Original Dolby Audio + Clean Subtitles)
+                  await status_msg.edit(
+                      f"🎞 **Step 2/3: Converting to 480p Data Saver...**\n"
+                      f"🎬 `{CLEAN_TITLE}`\n"
+                      f"🎧 Audio: Original Copy (Dolby/Uncompressed)\n\n"
+                      f"⏳ Idi 10–15 mins pattachu, please wait..."
+                  )
+                  out_480_name = f"{SAFE_FILE_TITLE} - 480p DataSaver.mkv"
+                  out_480_mkv = f"work/{out_480_name}"
+
+                  cmd_480 = [
+                      "ffmpeg", "-y", "-i", out_mkv,
+                      "-map", "0", "-map_metadata", "0",
+                      "-vf", "scale=-2:480",
+                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+                      "-c:a", "copy",
+                      "-c:s", "copy",
+                      out_480_mkv
+                  ]
+                  await asyncio.to_thread(
+                      subprocess.run, cmd_480, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                  )
+
+                  # Free HD file space
                   if os.path.exists(out_mkv):
                       os.remove(out_mkv)
 
+                  # 6. Upload 480p Data Saver File to B2
+                  sd_size_gb = await upload_to_b2(bucket, out_480_mkv, out_480_name, "File 2/2 (480p Data Saver)", status_msg)
+
+                  if os.path.exists(out_480_mkv):
+                      os.remove(out_480_mkv)
+
                   total_time = round(time.time() - t0, 1)
                   await status_msg.edit(
-                      f"✅ **B2 Upload Done in {total_time}s!**\n"
-                      f"🎬 `{out_name}`\n"
-                      f"🎧 Audio Tracks: `{len(audio_meta)}` (Clean)\n"
-                      f"💬 Subtitles: `{len(sub_streams)}` (Clean)\n"
-                      f"🪣 **Bucket:** `{B2_BUCKET}`\n"
-                      f"📦 **Size:** `{size_gb} GB`\n\n"
+                      f"✅ **Both Files Uploaded to B2 in {total_time}s!**\n\n"
+                      f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
+                      f"📱 **Data Saver:** `{out_480_name}` ({sd_size_gb} GB)\n"
+                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (Original Copy)\n"
+                      f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
+                      f"🪣 **Bucket:** `{B2_BUCKET}`\n\n"
                       f"🔒 Temporary B2 keys cleared."
                   )
               except Exception as e:
