@@ -12,29 +12,43 @@ const EXTRACT_WORKFLOW = process.env.WORKFLOW_FILE || "extract-audio.yml";
 const B2_WORKFLOW = "upload-b2.yml";
 const ADMIN_ID = process.env.ADMIN_ID;
 
-// Temporary in-memory state (auto-clears after trigger)
+const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const userState = new Map();
 
-async function sendTelegramMessage(chatId, text) {
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`, {
+async function tgCall(method, payload) {
+  const res = await fetch(`${TG_API}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      parse_mode: "HTML",
-    }),
+    body: JSON.stringify(payload),
   });
+  return res.json();
 }
 
-async function deleteTelegramMessage(chatId, messageId) {
-  await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/deleteMessage`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      message_id: messageId,
-    }),
+function sendMsg(chatId, text, buttons = null) {
+  const payload = { chat_id: chatId, text, parse_mode: "HTML" };
+  if (buttons) payload.reply_markup = { inline_keyboard: buttons };
+  return tgCall("sendMessage", payload);
+}
+
+function editMsg(chatId, messageId, text, buttons = null) {
+  const payload = {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    parse_mode: "HTML",
+  };
+  if (buttons) payload.reply_markup = { inline_keyboard: buttons };
+  return tgCall("editMessageText", payload);
+}
+
+function deleteMsg(chatId, messageId) {
+  return tgCall("deleteMessage", { chat_id: chatId, message_id: messageId });
+}
+
+function answerCallback(callbackQueryId, text = "") {
+  return tgCall("answerCallbackQuery", {
+    callback_query_id: callbackQueryId,
+    text,
   });
 }
 
@@ -48,10 +62,7 @@ async function triggerWorkflow(workflowFile, inputs) {
         Accept: "application/vnd.github+json",
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        ref: "main",
-        inputs,
-      }),
+      body: JSON.stringify({ ref: "main", inputs }),
     }
   );
   if (!res.ok) {
@@ -62,16 +73,160 @@ async function triggerWorkflow(workflowFile, inputs) {
   return { ok: true };
 }
 
-// Health check
+// Reusable UI helpers
+const MAIN_MENU_TEXT =
+  "🎬 <b>JJ Audio & B2 Bot Ready!</b>\n\nKindha unna option select chey:";
+const MAIN_MENU_BTN = [
+  [{ text: "🎧 Extract Audio", callback_data: "mode_extract" }],
+  [{ text: "☁️ Upload to B2", callback_data: "mode_b2" }],
+];
+
+function getAudioStepUI(state) {
+  const count = state.audioIds.length;
+  const text =
+    `🎬 Movie: <b>${state.movieTitle}</b>\n` +
+    `🎧 Added Audios: <b>${count}</b>\n\n` +
+    "Audio files add cheyyalante okati tarvata okati forward chey, lekapothe button click chey:";
+  const row1 =
+    count > 0
+      ? [
+          { text: `✅ Done (${count})`, callback_data: "audio_done" },
+          { text: "⏭ Skip Audio", callback_data: "audio_skip" },
+        ]
+      : [{ text: "⏭ Skip Audio", callback_data: "audio_skip" }];
+  const row2 = [
+    { text: "⬅️ Back", callback_data: "back_to_movie" },
+    { text: "❌ Cancel", callback_data: "cancel" },
+  ];
+  return { text, buttons: [row1, row2] };
+}
+
+const KEY_ID_UI = {
+  text:
+    "🔑 <b>Step 1/3:</b> Mee Backblaze B2 <b>Key ID</b> pampu:\n\n" +
+    "<i>(Security kosam nee message ventane auto-delete avuthundi)</i>",
+  buttons: [
+    [
+      { text: "⬅️ Back", callback_data: "back_to_audio" },
+      { text: "❌ Cancel", callback_data: "cancel" },
+    ],
+  ],
+};
+
+const APP_KEY_UI = {
+  text:
+    "🔐 <b>Step 2/3:</b> Ippudu <b>Application Key</b> pampu:\n\n" +
+    "<i>(Auto-delete avuthundi)</i>",
+  buttons: [
+    [
+      { text: "⬅️ Back", callback_data: "back_to_keyid" },
+      { text: "❌ Cancel", callback_data: "cancel" },
+    ],
+  ],
+};
+
+const BUCKET_UI = {
+  text: "🪣 <b>Step 3/3:</b> Ippudu <b>Bucket Name</b> pampu:",
+  buttons: [
+    [
+      { text: "⬅️ Back", callback_data: "back_to_appkey" },
+      { text: "❌ Cancel", callback_data: "cancel" },
+    ],
+  ],
+};
+
 app.get("/", (req, res) => {
   res.json({ status: "ok", bot: "Movie Audio & B2 Bot" });
 });
 
-// Webhook endpoint
 app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
   res.sendStatus(200);
 
   try {
+    // ========================
+    // 1. INLINE BUTTON CLICKS
+    // ========================
+    if (req.body.callback_query) {
+      const cb = req.body.callback_query;
+      const chatId = cb.message.chat.id;
+      const msgId = cb.message.message_id;
+      const userId = String(cb.from?.id || "");
+      const data = cb.data;
+
+      if (ADMIN_ID && userId !== String(ADMIN_ID)) {
+        return answerCallback(cb.id, "❌ Access denied.");
+      }
+
+      await answerCallback(cb.id);
+      const state = userState.get(chatId);
+
+      if (data === "cancel") {
+        userState.delete(chatId);
+        return editMsg(chatId, msgId, "❌ <b>Cancelled.</b>\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
+      }
+
+      if (data === "mode_extract") {
+        userState.set(chatId, { mode: "extract" });
+        return editMsg(
+          chatId,
+          msgId,
+          "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
+          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+        );
+      }
+
+      if (data === "mode_b2" || data === "back_to_movie") {
+        userState.set(chatId, { mode: "b2_wait_movie" });
+        return editMsg(
+          chatId,
+          msgId,
+          "☁️ <b>B2 Upload Mode ON!</b>\nStep 1: Movie file forward chey (up to 4 GB).",
+          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+        );
+      }
+
+      if (!state) {
+        return editMsg(chatId, msgId, "⚠️ Session expired.\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
+      }
+
+      if (data === "audio_skip") {
+        state.audioIds = [];
+        state.mode = "b2_wait_keyid";
+        return editMsg(chatId, msgId, "⏭ Audio skipped.\n\n" + KEY_ID_UI.text, KEY_ID_UI.buttons);
+      }
+
+      if (data === "audio_done") {
+        state.mode = "b2_wait_keyid";
+        return editMsg(
+          chatId,
+          msgId,
+          `✅ Selected <b>${state.audioIds.length} audio file(s)</b>.\n\n` + KEY_ID_UI.text,
+          KEY_ID_UI.buttons
+        );
+      }
+
+      if (data === "back_to_audio") {
+        state.mode = "b2_wait_audios";
+        const ui = getAudioStepUI(state);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data === "back_to_keyid") {
+        state.mode = "b2_wait_keyid";
+        return editMsg(chatId, msgId, KEY_ID_UI.text, KEY_ID_UI.buttons);
+      }
+
+      if (data === "back_to_appkey") {
+        state.mode = "b2_wait_appkey";
+        return editMsg(chatId, msgId, APP_KEY_UI.text, APP_KEY_UI.buttons);
+      }
+
+      return;
+    }
+
+    // ========================
+    // 2. NORMAL MESSAGES
+    // ========================
     const msg = req.body.message;
     if (!msg) return;
 
@@ -81,59 +236,36 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     const text = (msg.text || "").trim();
 
     if (ADMIN_ID && userId !== String(ADMIN_ID)) {
-      return sendTelegramMessage(chatId, "❌ Access denied.");
+      return sendMsg(chatId, "❌ Access denied.");
     }
 
-    // 1. Commands
+    // Commands
     if (text === "/start") {
       userState.delete(chatId);
-      return sendTelegramMessage(
-        chatId,
-        "🎬 <b>JJ Audio & B2 Bot Ready!</b>\n\n" +
-          "• /extract — Movie nunchi audio tracks extract chesi channel lo upload cheyyadaniki\n" +
-          "• /b2 — Movie ni Backblaze B2 lo upload cheyyadaniki (optional custom audio add)"
-      );
+      return sendMsg(chatId, MAIN_MENU_TEXT, MAIN_MENU_BTN);
     }
 
     if (text === "/extract") {
       userState.set(chatId, { mode: "extract" });
-      return sendTelegramMessage(
+      return sendMsg(
         chatId,
-        "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey."
+        "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
+        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
       );
     }
 
     if (text === "/b2") {
       userState.set(chatId, { mode: "b2_wait_movie" });
-      return sendTelegramMessage(
+      return sendMsg(
         chatId,
-        "☁️ <b>B2 Upload Mode ON!</b>\nStep 1: Movie file forward chey (up to 4 GB)."
+        "☁️ <b>B2 Upload Mode ON!</b>\nStep 1: Movie file forward chey (up to 4 GB).",
+        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
       );
     }
 
     const state = userState.get(chatId);
 
-    // 2. /skip or /done during optional audio step
-    if (state?.mode === "b2_wait_audios" && (text === "/skip" || text === "/done")) {
-      if (text === "/skip") {
-        state.audioIds = [];
-      }
-      state.mode = "b2_wait_keys";
-      const count = state.audioIds.length;
-      const infoTxt = count
-        ? `🎧 Selected <b>${count} audio file(s)</b>.`
-        : "⏭ Audio add skipped (original movie upload avuthundi).";
-
-      return sendTelegramMessage(
-        chatId,
-        `${infoTxt}\n\n` +
-          "🔑 Ippudu mee temporary <b>Backblaze B2 details</b> ee format lo pampu:\n" +
-          "<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>\n\n" +
-          "<i>(Security kosam nee message ventane auto-delete avuthundi)</i>"
-      );
-    }
-
-    // 3. Media handling (Movie / Audio)
+    // Media handling
     const media = msg.video || msg.document || msg.audio;
     if (media) {
       const fileName = media.file_name || "Movie.mkv";
@@ -141,17 +273,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       const movieTitle = captionFirstLine || fileName.replace(/\.[^/.]+$/, "");
 
       if (!state) {
-        return sendTelegramMessage(
-          chatId,
-          "⚠️ Mundhu /extract leda /b2 command select chey."
-        );
+        return sendMsg(chatId, "⚠️ Mundhu option select chey:", MAIN_MENU_BTN);
       }
 
       if (state.mode === "extract") {
-        await sendTelegramMessage(
-          chatId,
-          `⏳ <b>Audio Extraction started...</b>\n🎬 ${movieTitle}`
-        );
+        await sendMsg(chatId, `⏳ <b>Audio Extraction started...</b>\n🎬 ${movieTitle}`);
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
           chat_id: String(chatId),
           message_id: String(msgId),
@@ -159,76 +285,71 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         });
         userState.delete(chatId);
         if (!gh.ok) {
-          await sendTelegramMessage(
-            chatId,
-            `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`
-          );
+          await sendMsg(chatId, `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`);
         }
         return;
       }
 
       if (state.mode === "b2_wait_movie") {
-        userState.set(chatId, {
+        const newState = {
           mode: "b2_wait_audios",
           movieMsgId: msgId,
           movieTitle,
           audioIds: [],
-        });
-        return sendTelegramMessage(
-          chatId,
-          `🎬 Movie received: <b>${movieTitle}</b>\n\n` +
-            "🎧 <b>Add Audio Files? (Optional)</b>\n" +
-            "• Audio tracks add cheyyalante, audio file(s) forward chesi /done pampu.\n" +
-            "• Audio avsaram lekapothe direct ga /skip pampu."
-        );
+        };
+        userState.set(chatId, newState);
+        const ui = getAudioStepUI(newState);
+        return sendMsg(chatId, ui.text, ui.buttons);
       }
 
       if (state.mode === "b2_wait_audios") {
         state.audioIds.push(String(msgId));
-        return sendTelegramMessage(
-          chatId,
-          `🎧 Audio #${state.audioIds.length} added (<b>${movieTitle}</b>).\n` +
-            "Inka audio unte forward chey, lekapothe /done pampu."
-        );
+        const ui = getAudioStepUI(state);
+        return sendMsg(chatId, `🎧 Audio #${state.audioIds.length} added!\n\n` + ui.text, ui.buttons);
       }
     }
 
-    // 4. Handle Temporary B2 Keys
-    if (state?.mode === "b2_wait_keys" && text) {
-      const parts = text.split("|").map((p) => p.trim());
-      if (parts.length !== 3 || parts.some((p) => !p)) {
-        return sendTelegramMessage(
-          chatId,
-          "❌ Wrong format! Ila pampu:\n<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>"
-        );
+    // Step-by-step B2 Keys input
+    if (state && text && !text.startsWith("/")) {
+      if (state.mode === "b2_wait_keyid") {
+        state.b2KeyId = text;
+        state.mode = "b2_wait_appkey";
+        await deleteMsg(chatId, msgId);
+        return sendMsg(chatId, "✅ Key ID saved.\n\n" + APP_KEY_UI.text, APP_KEY_UI.buttons);
       }
 
-      const [keyId, appKey, bucketName] = parts;
-      await deleteTelegramMessage(chatId, msgId); // Delete keys message immediately
+      if (state.mode === "b2_wait_appkey") {
+        state.b2AppKey = text;
+        state.mode = "b2_wait_bucket";
+        await deleteMsg(chatId, msgId);
+        return sendMsg(chatId, "✅ Application Key saved.\n\n" + BUCKET_UI.text, BUCKET_UI.buttons);
+      }
 
-      const audioIdsStr = state.audioIds.length ? state.audioIds.join(",") : "none";
-      const gh = await triggerWorkflow(B2_WORKFLOW, {
-        chat_id: String(chatId),
-        movie_msg_id: String(state.movieMsgId),
-        audio_msg_ids: audioIdsStr,
-        movie_title: state.movieTitle,
-        b2_key_id: keyId,
-        b2_app_key: appKey,
-        b2_bucket: bucketName,
-      });
+      if (state.mode === "b2_wait_bucket") {
+        const bucketName = text;
+        await deleteMsg(chatId, msgId);
 
-      userState.delete(chatId);
+        const audioIdsStr = state.audioIds.length ? state.audioIds.join(",") : "none";
+        const gh = await triggerWorkflow(B2_WORKFLOW, {
+          chat_id: String(chatId),
+          movie_msg_id: String(state.movieMsgId),
+          audio_msg_ids: audioIdsStr,
+          movie_title: state.movieTitle,
+          b2_key_id: state.b2KeyId,
+          b2_app_key: state.b2AppKey,
+          b2_bucket: bucketName,
+        });
 
-      if (gh.ok) {
-        return sendTelegramMessage(
-          chatId,
-          `🚀 <b>B2 Workflow triggered!</b>\n🪣 Bucket: <code>${bucketName}</code>\n🔒 Keys message deleted.`
-        );
-      } else {
-        return sendTelegramMessage(
-          chatId,
-          `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`
-        );
+        userState.delete(chatId);
+
+        if (gh.ok) {
+          return sendMsg(
+            chatId,
+            `🚀 <b>B2 Workflow triggered!</b>\n🎬 ${state.movieTitle}\n🪣 Bucket: <code>${bucketName}</code>\n🔒 Temporary keys deleted.`
+          );
+        } else {
+          return sendMsg(chatId, `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`);
+        }
       }
     }
   } catch (err) {
@@ -236,7 +357,6 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
   }
 });
 
-// Helper route to register webhook
 app.get("/set-webhook", async (req, res) => {
   const renderUrl = process.env.RENDER_EXTERNAL_URL || req.query.url;
   if (!renderUrl) {
@@ -244,7 +364,7 @@ app.get("/set-webhook", async (req, res) => {
   }
   const webhookUrl = `${renderUrl.replace(/\/$/, "")}/webhook/${BOT_TOKEN}`;
   const tgRes = await fetch(
-    `https://api.telegram.org/bot${BOT_TOKEN}/setWebhook?url=${encodeURIComponent(webhookUrl)}`
+    `${TG_API}/setWebhook?url=${encodeURIComponent(webhookUrl)}`
   );
   const data = await tgRes.json();
   res.json(data);
