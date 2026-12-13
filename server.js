@@ -146,6 +146,51 @@ async function triggerWorkflow(workflowFile, inputs) {
   return { ok: true };
 }
 
+// Cancel all active (in_progress / queued) GitHub Actions runs
+async function cancelRunningWorkflows() {
+  let cancelledCount = 0;
+  const headers = {
+    Authorization: `Bearer ${GITHUB_TOKEN}`,
+    Accept: "application/vnd.github+json",
+  };
+
+  for (const status of ["in_progress", "queued"]) {
+    const res = await fetch(
+      `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs?status=${status}`,
+      { headers }
+    );
+    if (!res.ok) continue;
+    const data = await res.json();
+    for (const run of data.workflow_runs || []) {
+      const cRes = await fetch(
+        `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs/${run.id}/cancel`,
+        { method: "POST", headers }
+      );
+      if (cRes.ok || cRes.status === 202) cancelledCount++;
+    }
+  }
+  return cancelledCount;
+}
+
+// Full Cancel: clears state + queue + stops running GitHub Actions jobs
+async function cancelAllJobs(chatId, msgId = null) {
+  userState.delete(chatId);
+  const clearedQueue = jobQueue.length;
+  jobQueue.length = 0;
+  isProcessing = false;
+  currentJob = null;
+
+  const stoppedGH = await cancelRunningWorkflows();
+  const txt =
+    `🛑 <b>Cancelled Successfully!</b>\n\n` +
+    `• Cleared Queue: <b>${clearedQueue}</b> movie(s)\n` +
+    `• Stopped GitHub Jobs: <b>${stoppedGH}</b>\n\n` +
+    MAIN_MENU_TEXT;
+
+  if (msgId) return editMsg(chatId, msgId, txt, MAIN_MENU_BTN);
+  return sendMsg(chatId, txt, MAIN_MENU_BTN);
+}
+
 // Auto-Queue Processor with Live B2 Storage Routing
 async function processQueue() {
   if (isProcessing || jobQueue.length === 0) return;
@@ -157,7 +202,7 @@ async function processQueue() {
   try {
     const accounts = getB2Accounts();
     if (accounts.length === 0) {
-      await sendMsg(job.chatId, "❌ Render lo `B2_1`, `B2_2` accounts emi add cheyyaledu!");
+      await sendMsg(job.chatId, "❌ Render lo <code>B2_1</code>, <code>B2_2</code> accounts emi add cheyyaledu!");
       isProcessing = false;
       currentJob = null;
       return processQueue();
@@ -295,10 +340,15 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(chatId, msgId, MAIN_MENU_TEXT, MAIN_MENU_BTN);
       }
 
+      if (data === "stop_all") {
+        await editMsg(chatId, msgId, "⏳ <b>Stopping running jobs & clearing queue...</b>");
+        return cancelAllJobs(chatId, msgId);
+      }
+
       if (data === "check_storage") {
         const accounts = getB2Accounts();
         if (!accounts.length) {
-          return editMsg(chatId, msgId, "❌ No B2 accounts found in Render (`B2_1`, `B2_2`...).", [
+          return editMsg(chatId, msgId, "❌ No B2 accounts found in Render (<code>B2_1</code>, <code>B2_2</code>...).", [
             [{ text: "⬅️ Back", callback_data: "cancel" }],
           ]);
         }
@@ -330,8 +380,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           msgId,
           `📋 <b>Upload Queue Status</b>\n\n${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}`,
           [
-            [{ text: "🔄 Refresh", callback_data: "check_queue" }],
-            [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
+            [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all" }],
+            [
+              { text: "🔄 Refresh", callback_data: "check_queue" },
+              { text: "⬅️ Main Menu", callback_data: "cancel" },
+            ],
           ]
         );
       }
@@ -377,7 +430,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           chatId,
           msgId,
           `✅ <b>Added to Queue (#${pos}):</b> ${esc(state.movieTitle)}\n\n` +
-            `👉 Inko movie forward cheyyalante direct ga pampu, leda /start click chey.`
+            `👉 Inko movie forward cheyyalante direct ga pampu, leda /cancel tho stop chey.`
         );
         processQueue();
         return;
@@ -401,6 +454,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (text === "/start") {
       userState.delete(chatId);
       return sendMsg(chatId, MAIN_MENU_TEXT, MAIN_MENU_BTN);
+    }
+
+    if (text === "/cancel") {
+      const waitMsg = await sendMsg(chatId, "⏳ <b>Stopping running jobs & clearing queue...</b>");
+      return cancelAllJobs(chatId, waitMsg?.result?.message_id);
     }
 
     const state = userState.get(chatId);
