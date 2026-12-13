@@ -36,9 +36,21 @@ function editMsg(chatId, messageId, text, buttons = null) {
     message_id: messageId,
     text,
     parse_mode: "HTML",
+    reply_markup: { inline_keyboard: buttons || [] },
   };
-  if (buttons) payload.reply_markup = { inline_keyboard: buttons };
   return tgCall("editMessageText", payload);
+}
+
+async function updateOrSend(chatId, state, text, buttons = null) {
+  if (state?.promptMsgId) {
+    const res = await editMsg(chatId, state.promptMsgId, text, buttons);
+    if (res?.ok) return res;
+  }
+  const sent = await sendMsg(chatId, text, buttons);
+  if (state && sent?.result?.message_id) {
+    state.promptMsgId = sent.result.message_id;
+  }
+  return sent;
 }
 
 function deleteMsg(chatId, messageId) {
@@ -73,7 +85,6 @@ async function triggerWorkflow(workflowFile, inputs) {
   return { ok: true };
 }
 
-// Reusable UI helpers
 const MAIN_MENU_TEXT =
   "🎬 <b>JJ Audio & B2 Bot Ready!</b>\n\nKindha unna option select chey:";
 const MAIN_MENU_BTN = [
@@ -143,9 +154,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
   res.sendStatus(200);
 
   try {
-    // ========================
     // 1. INLINE BUTTON CLICKS
-    // ========================
     if (req.body.callback_query) {
       const cb = req.body.callback_query;
       const chatId = cb.message.chat.id;
@@ -166,7 +175,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (data === "mode_extract") {
-        userState.set(chatId, { mode: "extract" });
+        userState.set(chatId, { mode: "extract", promptMsgId: msgId });
         return editMsg(
           chatId,
           msgId,
@@ -176,7 +185,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (data === "mode_b2" || data === "back_to_movie") {
-        userState.set(chatId, { mode: "b2_wait_movie" });
+        userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: msgId });
         return editMsg(
           chatId,
           msgId,
@@ -188,6 +197,8 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       if (!state) {
         return editMsg(chatId, msgId, "⚠️ Session expired.\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
       }
+
+      state.promptMsgId = msgId;
 
       if (data === "audio_skip") {
         state.audioIds = [];
@@ -224,9 +235,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return;
     }
 
-    // ========================
     // 2. NORMAL MESSAGES
-    // ========================
     const msg = req.body.message;
     if (!msg) return;
 
@@ -239,33 +248,33 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return sendMsg(chatId, "❌ Access denied.");
     }
 
-    // Commands
     if (text === "/start") {
       userState.delete(chatId);
       return sendMsg(chatId, MAIN_MENU_TEXT, MAIN_MENU_BTN);
     }
 
     if (text === "/extract") {
-      userState.set(chatId, { mode: "extract" });
-      return sendMsg(
+      const sent = await sendMsg(
         chatId,
         "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
         [[{ text: "⬅️ Back", callback_data: "cancel" }]]
       );
+      userState.set(chatId, { mode: "extract", promptMsgId: sent?.result?.message_id });
+      return;
     }
 
     if (text === "/b2") {
-      userState.set(chatId, { mode: "b2_wait_movie" });
-      return sendMsg(
+      const sent = await sendMsg(
         chatId,
         "☁️ <b>B2 Upload Mode ON!</b>\nStep 1: Movie file forward chey (up to 4 GB).",
         [[{ text: "⬅️ Back", callback_data: "cancel" }]]
       );
+      userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
+      return;
     }
 
     const state = userState.get(chatId);
 
-    // Media handling
     const media = msg.video || msg.document || msg.audio;
     if (media) {
       const fileName = media.file_name || "Movie.mkv";
@@ -277,16 +286,16 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (state.mode === "extract") {
-        await sendMsg(chatId, `⏳ <b>Audio Extraction started...</b>\n🎬 ${movieTitle}`);
+        await updateOrSend(chatId, state, `⏳ <b>Audio Extraction started...</b>\n🎬 ${movieTitle}`);
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
           chat_id: String(chatId),
           message_id: String(msgId),
           movie_title: movieTitle,
         });
-        userState.delete(chatId);
         if (!gh.ok) {
-          await sendMsg(chatId, `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`);
+          await updateOrSend(chatId, state, `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`);
         }
+        userState.delete(chatId);
         return;
       }
 
@@ -296,33 +305,36 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           movieMsgId: msgId,
           movieTitle,
           audioIds: [],
+          promptMsgId: null,
         };
-        userState.set(chatId, newState);
         const ui = getAudioStepUI(newState);
-        return sendMsg(chatId, ui.text, ui.buttons);
+        const sent = await sendMsg(chatId, ui.text, ui.buttons);
+        newState.promptMsgId = sent?.result?.message_id;
+        userState.set(chatId, newState);
+        return;
       }
 
       if (state.mode === "b2_wait_audios") {
         state.audioIds.push(String(msgId));
         const ui = getAudioStepUI(state);
-        return sendMsg(chatId, `🎧 Audio #${state.audioIds.length} added!\n\n` + ui.text, ui.buttons);
+        return updateOrSend(chatId, state, `🎧 Audio #${state.audioIds.length} added!\n\n` + ui.text, ui.buttons);
       }
     }
 
-    // Step-by-step B2 Keys input
+    // Step-by-step B2 Keys (edits the SAME single message)
     if (state && text && !text.startsWith("/")) {
       if (state.mode === "b2_wait_keyid") {
         state.b2KeyId = text;
         state.mode = "b2_wait_appkey";
         await deleteMsg(chatId, msgId);
-        return sendMsg(chatId, "✅ Key ID saved.\n\n" + APP_KEY_UI.text, APP_KEY_UI.buttons);
+        return updateOrSend(chatId, state, "✅ Key ID saved.\n\n" + APP_KEY_UI.text, APP_KEY_UI.buttons);
       }
 
       if (state.mode === "b2_wait_appkey") {
         state.b2AppKey = text;
         state.mode = "b2_wait_bucket";
         await deleteMsg(chatId, msgId);
-        return sendMsg(chatId, "✅ Application Key saved.\n\n" + BUCKET_UI.text, BUCKET_UI.buttons);
+        return updateOrSend(chatId, state, "✅ Application Key saved.\n\n" + BUCKET_UI.text, BUCKET_UI.buttons);
       }
 
       if (state.mode === "b2_wait_bucket") {
@@ -340,16 +352,18 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           b2_bucket: bucketName,
         });
 
-        userState.delete(chatId);
-
         if (gh.ok) {
-          return sendMsg(
+          await updateOrSend(
             chatId,
+            state,
             `🚀 <b>B2 Workflow triggered!</b>\n🎬 ${state.movieTitle}\n🪣 Bucket: <code>${bucketName}</code>\n🔒 Temporary keys deleted.`
           );
         } else {
-          return sendMsg(chatId, `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`);
+          await updateOrSend(chatId, state, `❌ GitHub Actions trigger failed:\n<code>${gh.error}</code>`);
         }
+
+        userState.delete(chatId);
+        return;
       }
     }
   } catch (err) {
