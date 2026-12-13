@@ -1,11 +1,13 @@
-name: Telegram to Backblaze B2 Uploader
+name: Telegram to Backblaze B2 (Optional Audio Mux)
 
 on:
   workflow_dispatch:
     inputs:
       chat_id:
         required: true
-      message_id:
+      movie_msg_id:
+        required: true
+      audio_msg_ids:
         required: true
       movie_title:
         required: true
@@ -39,20 +41,25 @@ jobs:
       - name: Install dependencies
         run: pip install -q telethon cryptg FastTelethonhelper b2sdk
 
-      - name: Download from Telegram & Upload to B2
+      - name: Install FFmpeg (only if audio muxing)
+        if: ${{ inputs.audio_msg_ids != 'none' }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+
+      - name: Download, Optional Mux & Upload to B2
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           SRC_CHAT_ID: ${{ inputs.chat_id }}
-          SRC_MSG_ID: ${{ inputs.message_id }}
+          MOVIE_MSG_ID: ${{ inputs.movie_msg_id }}
+          AUDIO_MSG_IDS: ${{ inputs.audio_msg_ids }}
           MOVIE_TITLE: ${{ inputs.movie_title }}
           B2_KEY_ID: ${{ inputs.b2_key_id }}
           B2_APP_KEY: ${{ inputs.b2_app_key }}
           B2_BUCKET: ${{ inputs.b2_bucket }}
         run: |
           python3 - <<'EOF'
-          import os, re, time, asyncio
+          import os, re, time, asyncio, subprocess
           from telethon import TelegramClient
           from FastTelethonhelper import fast_download
           from b2sdk.v2 import InMemoryAccountInfo, B2Api
@@ -61,69 +68,138 @@ jobs:
           API_HASH = os.environ["TG_API_HASH"]
           BOT_TOKEN = os.environ["BOT_TOKEN"]
           SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
-          SRC_MSG_ID = int(os.environ["SRC_MSG_ID"])
+          MOVIE_MSG_ID = int(os.environ["MOVIE_MSG_ID"])
+          RAW_AUDIO_IDS = os.environ["AUDIO_MSG_IDS"].strip()
+          AUDIO_MSG_IDS = [] if RAW_AUDIO_IDS == "none" else [int(x.strip()) for x in RAW_AUDIO_IDS.split(",") if x.strip()]
           RAW_TITLE = os.environ["MOVIE_TITLE"]
 
           B2_KEY_ID = os.environ["B2_KEY_ID"].strip()
           B2_APP_KEY = os.environ["B2_APP_KEY"].strip()
           B2_BUCKET = os.environ["B2_BUCKET"].strip()
 
+          LANG_CODES = {
+              "telugu": ("tel", "Telugu"),
+              "tamil": ("tam", "Tamil"),
+              "hindi": ("hin", "Hindi"),
+              "malayalam": ("mal", "Malayalam"),
+              "kannada": ("kan", "Kannada"),
+              "english": ("eng", "English"),
+          }
+
+          def detect_lang(text):
+              low = text.lower()
+              for key, val in LANG_CODES.items():
+                  if key in low:
+                      return val
+              return ("und", "Audio")
+
           async def main():
               t0 = time.time()
+              os.makedirs("work", exist_ok=True)
               client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+              mode_txt = f"Mux ({len(AUDIO_MSG_IDS)} audio) + B2" if AUDIO_MSG_IDS else "Direct B2 Upload"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"⚡ **B2 Upload Workflow Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
+                  f"⚡ **Workflow Started ({mode_txt})**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
               )
 
               try:
-                  msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
-                  if not msg or not msg.media:
-                      await status_msg.edit("❌ File dorakaledu.")
+                  # 1. Download Movie
+                  movie_msg = await client.get_messages(SRC_CHAT_ID, ids=MOVIE_MSG_ID)
+                  if not movie_msg or not movie_msg.media:
+                      await status_msg.edit("❌ Movie file dorakaledu.")
                       return
 
-                  file_size = getattr(msg.file, "size", 0) or 0
+                  file_size = getattr(movie_msg.file, "size", 0) or 0
                   if file_size > 4 * 1024 * 1024 * 1024:
                       gb = round(file_size / (1024 ** 3), 2)
                       await status_msg.edit(f"❌ File too large ({gb} GB). Max 4 GB matrame.")
                       return
 
-                  # 1. Fast Download from Telegram
-                  await status_msg.edit(f"⬇️ **Downloading from Telegram...**\n🎬 `{RAW_TITLE}`")
-                  local_file = await fast_download(
-                      client, msg, reply=status_msg, download_folder="./"
-                  )
+                  await status_msg.edit(f"⬇️ **Downloading Movie...**\n🎬 `{RAW_TITLE}`")
+                  movie_file = await fast_download(client, movie_msg, reply=status_msg, download_folder="work/")
 
-                  # 2. Connect & Upload to Backblaze B2
-                  size_gb = round(os.path.getsize(local_file) / (1024 ** 3), 2)
+                  final_file = movie_file
+                  clean_name = re.sub(r'[\\/*?:"<>|]', "", os.path.basename(movie_file)).strip()
+
+                  # 2. Optional: Download & Mux Custom Audios
+                  if AUDIO_MSG_IDS:
+                      audio_files = []
+                      for idx, a_id in enumerate(AUDIO_MSG_IDS, start=1):
+                          a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
+                          if not a_msg or not a_msg.media:
+                              continue
+                          await status_msg.edit(f"⬇️ **Downloading Audio ({idx}/{len(AUDIO_MSG_IDS)})...**")
+                          a_path = await fast_download(client, a_msg, reply=status_msg, download_folder="work/")
+                          hint = f"{os.path.basename(a_path)} {a_msg.text or ''}"
+                          iso, label = detect_lang(hint)
+                          audio_files.append((a_path, iso, label))
+
+                      if audio_files:
+                          await status_msg.edit(f"⚙️ **Adding {len(audio_files)} Audio Track(s)...**\n🎬 `{RAW_TITLE}`")
+                          base_name = os.path.splitext(re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE).strip())[0]
+                          clean_name = f"{base_name}.mkv"
+                          out_mkv = f"work/{clean_name}"
+
+                          cmd = ["ffmpeg", "-y", "-i", movie_file]
+                          for a_path, _, _ in audio_files:
+                              cmd += ["-i", a_path]
+
+                          # Video + ONLY shared audios + optional subtitles
+                          cmd += ["-map", "0:v:0"]
+                          for i in range(len(audio_files)):
+                              cmd += ["-map", f"{i+1}:a:0"]
+                          cmd += ["-map", "0:s?"]
+
+                          cmd += ["-map_metadata", "-1", "-c", "copy"]
+                          for i, (_, iso, label) in enumerate(audio_files):
+                              cmd += [
+                                  f"-metadata:s:a:{i}", f"language={iso}",
+                                  f"-metadata:s:a:{i}", f"title={label}"
+                              ]
+
+                          cmd.append(out_mkv)
+                          subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                          # Free disk space before B2 upload
+                          if os.path.exists(movie_file):
+                              os.remove(movie_file)
+                          for a_path, _, _ in audio_files:
+                              if os.path.exists(a_path):
+                                  os.remove(a_path)
+
+                          final_file = out_mkv
+
+                  # 3. Upload to Backblaze B2
+                  size_gb = round(os.path.getsize(final_file) / (1024 ** 3), 2)
                   await status_msg.edit(
                       f"☁️ **Uploading to Backblaze B2...**\n"
+                      f"🎬 `{clean_name}`\n"
                       f"🪣 Bucket: `{B2_BUCKET}`\n"
-                      f"📦 Size: `{size_gb} GB`\n\n"
-                      f"⏳ Please wait..."
+                      f"📦 Size: `{size_gb} GB`"
                   )
 
                   info = InMemoryAccountInfo()
                   b2_api = B2Api(info)
                   b2_api.authorize_account("production", B2_KEY_ID, B2_APP_KEY)
                   bucket = b2_api.get_bucket_by_name(B2_BUCKET)
+                  bucket.upload_local_file(local_file=final_file, file_name=clean_name)
 
-                  clean_name = re.sub(r'[\\/*?:"<>|]', "", os.path.basename(local_file)).strip()
-                  bucket.upload_local_file(local_file=local_file, file_name=clean_name)
-
-                  if os.path.exists(local_file):
-                      os.remove(local_file)
+                  if os.path.exists(final_file):
+                      os.remove(final_file)
 
                   total_time = round(time.time() - t0, 1)
+                  extra_line = f"🎧 Custom Audios Added: `{len(AUDIO_MSG_IDS)}`\n" if AUDIO_MSG_IDS else ""
                   await status_msg.edit(
                       f"✅ **B2 Upload Done in {total_time}s!**\n"
                       f"🎬 `{clean_name}`\n"
+                      f"{extra_line}"
                       f"🪣 **Bucket:** `{B2_BUCKET}`\n"
                       f"📦 **Size:** `{size_gb} GB`\n\n"
                       f"🔒 Temporary B2 keys cleared."
                   )
               except Exception as e:
-                  await status_msg.edit(f"❌ **B2 Error:** `{e}`")
+                  await status_msg.edit(f"❌ **Error:** `{e}`")
                   raise
               finally:
                   await client.disconnect()
