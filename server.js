@@ -461,6 +461,67 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return cancelAllJobs(chatId, waitMsg?.result?.message_id);
     }
 
+    if (text === "/extract") {
+      const sent = await sendMsg(
+        chatId,
+        "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
+        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+      );
+      userState.set(chatId, { mode: "extract", promptMsgId: sent?.result?.message_id });
+      return;
+    }
+
+    if (text === "/b2") {
+      const sent = await sendMsg(
+        chatId,
+        "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie file(s) forward chey (up to 4 GB). Bot automatic ga best B2 account select chestundi.",
+        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+      );
+      userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
+      return;
+    }
+
+    if (text === "/storage") {
+      const accounts = getB2Accounts();
+      if (!accounts.length) {
+        return sendMsg(chatId, "❌ No B2 accounts found in Render (<code>B2_1</code>, <code>B2_2</code>...).");
+      }
+      const wait = await sendMsg(chatId, "⏳ <b>Checking live B2 storage...</b>");
+      const statuses = await Promise.all(accounts.map(checkAccountStorage));
+      const lines = statuses.map((a) => {
+        if (!a.ok) return `• <b>${a.name}</b>: ❌ ${esc(a.error)}`;
+        const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
+        return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB} GB</b> | Free: <b>${a.freeGB} GB</b>`;
+      });
+      return editMsg(
+        chatId,
+        wait?.result?.message_id,
+        `📊 <b>Live B2 Storage (${accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
+        [
+          [{ text: "🔄 Refresh", callback_data: "check_storage" }],
+          [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
+        ]
+      );
+    }
+
+    if (text === "/queue") {
+      const activeTxt = currentJob ? `▶️ <b>Running:</b> ${esc(currentJob.movieTitle)}\n\n` : "💤 Currently idle.\n\n";
+      const qList = jobQueue.length
+        ? jobQueue.map((j, i) => `${i + 1}. ${esc(j.movieTitle)}`).join("\n")
+        : "Queue empty.";
+      return sendMsg(
+        chatId,
+        `📋 <b>Upload Queue Status</b>\n\n${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}`,
+        [
+          [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all" }],
+          [
+            { text: "🔄 Refresh", callback_data: "check_queue" },
+            { text: "⬅️ Main Menu", callback_data: "cancel" },
+          ],
+        ]
+      );
+    }
+
     const state = userState.get(chatId);
     const media = msg.video || msg.document || msg.audio;
 
