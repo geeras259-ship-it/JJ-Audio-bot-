@@ -1,777 +1,373 @@
-import express from "express";
-import fetch from "node-fetch";
-import crypto from "crypto";
-
-const app = express();
-app.use(express.json());
-
-const BOT_TOKEN = process.env.BOT_TOKEN;
-const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-const GITHUB_OWNER = process.env.GITHUB_OWNER;
-const GITHUB_REPO = process.env.GITHUB_REPO;
-const EXTRACT_WORKFLOW = process.env.WORKFLOW_FILE || "extract-audio.yml";
-const B2_WORKFLOW = "upload-b2.yml";
-const ADMIN_ID = process.env.ADMIN_ID;
-const B2_LIMIT_GB = 9.8; // 10 GB free limit with 200 MB safety buffer
-const ACCOUNTS_FILE = ".b2_accounts.enc";
-
-const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
-const userState = new Map();
-const jobQueue = [];
-let isProcessing = false;
-let currentJob = null;
-let b2Accounts = [];
-let accountsSha = null;
-
-function esc(str = "") {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-// --- AES-256-GCM Encryption (using BOT_TOKEN as key) ---
-function getEncKey() {
-  return crypto.createHash("sha256").update(BOT_TOKEN || "default_secret").digest();
-}
-
-function encryptData(obj) {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv("aes-256-gcm", getEncKey(), iv);
-  let enc = cipher.update(JSON.stringify(obj), "utf8", "hex");
-  enc += cipher.final("hex");
-  const tag = cipher.getAuthTag().toString("hex");
-  return `${iv.toString("hex")}:${tag}:${enc}`;
-}
-
-function decryptData(payload) {
-  const [ivHex, tagHex, encHex] = payload.trim().split(":");
-  const decipher = crypto.createDecipheriv("aes-256-gcm", getEncKey(), Buffer.from(ivHex, "hex"));
-  decipher.setAuthTag(Buffer.from(tagHex, "hex"));
-  let dec = decipher.update(encHex, "hex", "utf8");
-  dec += decipher.final("utf8");
-  return JSON.parse(dec);
-}
-
-// --- Load & Save B2 Accounts in GitHub (Persistent across Render restarts) ---
-async function loadB2Accounts() {
-  try {
-    const res = await fetch(
-      `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${ACCOUNTS_FILE}`,
-      {
-        headers: {
-          Authorization: `Bearer ${GITHUB_TOKEN}`,
-          Accept: "application/vnd.github+json",
-        },
-      }
-    );
-    if (res.ok) {
-      const data = await res.json();
-      accountsSha = data.sha;
-      const raw = Buffer.from(data.content, "base64").toString("utf8");
-      b2Accounts = decryptData(raw);
-      console.log(`Loaded ${b2Accounts.length} B2 account(s) from GitHub.`);
-    } else {
-      b2Accounts = [];
-      accountsSha = null;
-    }
-  } catch (err) {
-    console.error("Load B2 Accounts Error:", err.message);
-  }
-}
-
-async function saveB2Accounts() {
-  const encrypted = encryptData(b2Accounts);
-  const body = {
-    message: "Update encrypted B2 accounts",
-    content: Buffer.from(encrypted, "utf8").toString("base64"),
-    ...(accountsSha ? { sha: accountsSha } : {}),
-  };
-  const res = await fetch(
-    `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${ACCOUNTS_FILE}`,
-    {
-      method: "PUT",
-      headers: {
-        Authorization: `Bearer ${GITHUB_TOKEN}`,
-        Accept: "application/vnd.github+json",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-    }
-  );
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`GitHub Save Error: ${errText}`);
-  }
-  const data = await res.json();
-  accountsSha = data.content?.sha || accountsSha;
-}
-
-// --- Live B2 Storage Check ---
-async function checkAccountStorage(acc) {
-  try {
-    const authStr = Buffer.from(`${acc.keyId}:${acc.appKey}`).toString("base64");
-    const authRes = await fetch("https://api.backblazeb2.com/b2api/v2/b2_authorize_account", {
-      headers: { Authorization: `Basic ${authStr}` },
-    });
-    if (!authRes.ok) return { ...acc, ok: false, error: "Auth Failed" };
-    const auth = await authRes.json();
-
-    const bRes = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_buckets`, {
-      method: "POST",
-      headers: { Authorization: auth.authorizationToken, "Content-Type": "application/json" },
-      body: JSON.stringify({ accountId: auth.accountId, bucketName: acc.bucket }),
-    });
-    const bData = await bRes.json();
-    const bucketObj = bData.buckets?.[0];
-    if (!bucketObj) return { ...acc, ok: false, error: "Bucket Not Found" };
-
-    let totalBytes = 0;
-    let nextFileName = null;
-    do {
-      const fRes = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_file_names`, {
-        method: "POST",
-        headers: { Authorization: auth.authorizationToken, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          bucketId: bucketObj.bucketId,
-          maxFileCount: 1000,
-          ...(nextFileName ? { startFileName: nextFileName } : {}),
-        }),
-      });
-      const fData = await fRes.json();
-      for (const f of fData.files || []) totalBytes += f.contentLength || 0;
-      nextFileName = fData.nextFileName || null;
-    } while (nextFileName);
-
-    const usedGB = Number((totalBytes / 1024 ** 3).toFixed(2));
-    const freeGB = Number(Math.max(0, B2_LIMIT_GB - usedGB).toFixed(2));
-    return { ...acc, ok: true, usedGB, freeGB };
-  } catch (err) {
-    return { ...acc, ok: false, error: err.message };
-  }
-}
-
-// --- Telegram Helpers ---
-async function tgCall(method, payload) {
-  const res = await fetch(`${TG_API}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return res.json();
-}
-
-function sendMsg(chatId, text, buttons = null) {
-  const payload = { chat_id: chatId, text, parse_mode: "HTML" };
-  if (buttons) payload.reply_markup = { inline_keyboard: buttons };
-  return tgCall("sendMessage", payload);
-}
-
-function editMsg(chatId, messageId, text, buttons = null) {
-  const payload = {
-    chat_id: chatId,
-    message_id: messageId,
-    text,
-    parse_mode: "HTML",
-    reply_markup: { inline_keyboard: buttons || [] },
-  };
-  return tgCall("editMessageText", payload);
-}
-
-function deleteMsg(chatId, messageId) {
-  return tgCall("deleteMessage", { chat_id: chatId, message_id: messageId });
-}
-
-async function updateOrSend(chatId, state, text, buttons = null) {
-  if (state?.promptMsgId) {
-    const res = await editMsg(chatId, state.promptMsgId, text, buttons);
-    if (res?.ok) return res;
-  }
-  const sent = await sendMsg(chatId, text, buttons);
-  if (state && sent?.result?.message_id) {
-    state.promptMsgId = sent.result.message_id;
-  }
-  return sent;
-}
-
-function answerCallback(callbackQueryId, text = "") {
-  return tgCall("answerCallbackQuery", { callback_query_id: callbackQueryId, text });
-}
-
-// --- GitHub Actions Helpers ---
-async function triggerWorkflow(workflowFile, inputs) {
-  const res = await fetch(
-    `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${workflowFile}/dispatches`,
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${GITHUB_TOKEN}`,
-        Accept: "application/vnd.github+json",
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ ref: "main", inputs }),
-    }
-  );
-  if (!res.ok) {
-    const errText = await res.text();
-    console.error("GitHub Trigger Error:", errText);
-    return { ok: false, error: errText };
-  }
-  return { ok: true };
-}
-
-async function cancelRunningWorkflows() {
-  let cancelledCount = 0;
-  const headers = {
-    Authorization: `Bearer ${GITHUB_TOKEN}`,
-    Accept: "application/vnd.github+json",
-  };
-  for (const status of ["in_progress", "queued"]) {
-    const res = await fetch(
-      `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs?status=${status}`,
-      { headers }
-    );
-    if (!res.ok) continue;
-    const data = await res.json();
-    for (const run of data.workflow_runs || []) {
-      const cRes = await fetch(
-        `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs/${run.id}/cancel`,
-        { method: "POST", headers }
-      );
-      if (cRes.ok || cRes.status === 202) cancelledCount++;
-    }
-  }
-  return cancelledCount;
-}
-
-async function cancelAllJobs(chatId, msgId = null) {
-  userState.delete(chatId);
-  const clearedQueue = jobQueue.length;
-  jobQueue.length = 0;
-  isProcessing = false;
-  currentJob = null;
-
-  const stoppedGH = await cancelRunningWorkflows();
-  const txt =
-    `🛑 <b>Cancelled Successfully!</b>\n\n` +
-    `• Cleared Queue: <b>${clearedQueue}</b> movie(s)\n` +
-    `• Stopped GitHub Jobs: <b>${stoppedGH}</b>\n\n` +
-    MAIN_MENU_TEXT;
-
-  if (msgId) return editMsg(chatId, msgId, txt, MAIN_MENU_BTN);
-  return sendMsg(chatId, txt, MAIN_MENU_BTN);
-}
-
-// --- Auto-Queue Processor ---
-async function processQueue() {
-  if (isProcessing || jobQueue.length === 0) return;
-
-  isProcessing = true;
-  const job = jobQueue.shift();
-  currentJob = job;
-
-  try {
-    if (b2Accounts.length === 0) await loadB2Accounts();
-    if (b2Accounts.length === 0) {
-      await sendMsg(job.chatId, "❌ B2 accounts emi add cheyyaledu! Mundhu <b>➕ Add B2</b> click chesi account add chey.", MAIN_MENU_BTN);
-      isProcessing = false;
-      currentJob = null;
-      return processQueue();
-    }
-
-    const hdGB = job.fileSize / 1024 ** 3;
-    const neededGB = Number((hdGB * 1.45).toFixed(2));
-
-    const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
-    const selected = statuses.find((a) => a.ok && a.freeGB >= neededGB);
-
-    if (!selected) {
-      const summary = statuses
-        .map((a) =>
-          a.ok
-            ? `• <b>${a.name}</b> (${esc(a.bucket)}): ${a.usedGB}/10 GB`
-            : `• <b>${a.name}</b>: ❌ ${esc(a.error)}`
-        )
-        .join("\n");
-
-      await sendMsg(
-        job.chatId,
-        `🚨 <b>Storage Full Alert!</b>\n\n` +
-          `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
-          `📦 Space Needed: <b>~${neededGB} GB</b> (HD + 480p)\n\n` +
-          `${summary}\n\n` +
-          `👉 Kotha B2 account add cheyyadaniki <b>/addb2</b> click chey.`
-      );
-      isProcessing = false;
-      currentJob = null;
-      return processQueue();
-    }
-
-    const baseUrl = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
-    const callbackUrl = baseUrl ? `${baseUrl}/job-done/${BOT_TOKEN}` : "";
-
-    const gh = await triggerWorkflow(B2_WORKFLOW, {
-      chat_id: String(job.chatId),
-      movie_msg_id: String(job.movieMsgId),
-      audio_msg_ids: job.audioIds.length ? job.audioIds.join(",") : "none",
-      movie_title: job.movieTitle,
-      b2_key_id: selected.keyId,
-      b2_app_key: selected.appKey,
-      b2_bucket: selected.bucket,
-      callback_url: callbackUrl,
-    });
-
-    if (gh.ok) {
-      await sendMsg(
-        job.chatId,
-        `🚀 <b>Auto-Routed & Started!</b>\n` +
-          `🎬 <b>${esc(job.movieTitle)}</b>\n` +
-          `☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n` +
-          `📊 Live Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b>\n` +
-          `📋 Remaining in Queue: <b>${jobQueue.length}</b>`
-      );
-    } else {
-      await sendMsg(job.chatId, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
-      isProcessing = false;
-      currentJob = null;
-      return processQueue();
-    }
-  } catch (err) {
-    console.error("Queue Error:", err);
-    isProcessing = false;
-    currentJob = null;
-    return processQueue();
-  }
-}
-
-// --- UI Templates ---
-const MAIN_MENU_TEXT =
-  "🎬 <b>JJ Audio & Smart B2 Bot Ready!</b>\n\nKindha unna option select chey:";
-const MAIN_MENU_BTN = [
-  [{ text: "🎧 Extract Audio", callback_data: "mode_extract" }],
-  [{ text: "☁️ Upload to B2 (Auto-Route)", callback_data: "mode_b2" }],
-  [
-    { text: "📊 B2 Storage", callback_data: "check_storage" },
-    { text: "📋 Queue Status", callback_data: "check_queue" },
-  ],
-  [
-    { text: "➕ Add B2", callback_data: "add_b2" },
-    { text: "🗑 Manage B2", callback_data: "manage_b2" },
-  ],
-];
-
-function getAudioStepUI(state) {
-  const count = state.audioIds.length;
-  const text =
-    `🎬 Movie: <b>${esc(state.movieTitle)}</b>\n` +
-    `🎧 Added Audios: <b>${count}</b>\n\n` +
-    "Audio files add cheyyalante forward chey, lekapothe button click chey:";
-  const row1 =
-    count > 0
-      ? [
-          { text: `✅ Add to Queue (${count} Audio)`, callback_data: "queue_movie" },
-          { text: "⏭ Skip Audio", callback_data: "queue_skip_audio" },
-        ]
-      : [{ text: "🚀 Start / Add to Queue", callback_data: "queue_skip_audio" }];
-  const row2 = [
-    { text: "⬅️ Back", callback_data: "back_to_movie" },
-    { text: "❌ Cancel", callback_data: "cancel" },
-  ];
-  return { text, buttons: [row1, row2] };
-}
-
-function getManageB2UI() {
-  if (!b2Accounts.length) {
-    return {
-      text: "📭 <b>No B2 Accounts Connected.</b>\n\nAccount add cheyyadaniki <b>➕ Add B2</b> click chey.",
-      buttons: [
-        [{ text: "➕ Add B2", callback_data: "add_b2" }],
-        [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
-      ],
-    };
-  }
-  const buttons = b2Accounts.map((a, idx) => [
-    { text: `🗑 Delete ${a.name} (${a.bucket})`, callback_data: `del_b2_${idx}` },
-  ]);
-  buttons.push([{ text: "➕ Add New B2", callback_data: "add_b2" }]);
-  buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
-  return {
-    text: `⚙️ <b>Manage B2 Accounts (${b2Accounts.length})</b>\n\nDelete cheyyalsina account click chey:`,
-    buttons,
-  };
-}
-
-// --- Routes ---
-app.get("/", (req, res) => {
-  res.json({ status: "ok", accounts: b2Accounts.length, queued: jobQueue.length, active: isProcessing });
-});
-
-app.post(`/job-done/${BOT_TOKEN}`, (req, res) => {
-  res.sendStatus(200);
-  isProcessing = false;
-  currentJob = null;
-  processQueue();
-});
-
-app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
-  res.sendStatus(200);
-
-  try {
-    // 1. INLINE BUTTON CLICKS
-    if (req.body.callback_query) {
-      const cb = req.body.callback_query;
-      const chatId = cb.message.chat.id;
-      const msgId = cb.message.message_id;
-      const userId = String(cb.from?.id || "");
-      const data = cb.data;
-
-      if (ADMIN_ID && userId !== String(ADMIN_ID)) {
-        return answerCallback(cb.id, "❌ Access denied.");
-      }
-
-      await answerCallback(cb.id);
-      const state = userState.get(chatId);
-
-      if (data === "cancel") {
-        userState.delete(chatId);
-        return editMsg(chatId, msgId, MAIN_MENU_TEXT, MAIN_MENU_BTN);
-      }
-
-      if (data === "stop_all") {
-        await editMsg(chatId, msgId, "⏳ <b>Stopping running jobs & clearing queue...</b>");
-        return cancelAllJobs(chatId, msgId);
-      }
-
-      if (data === "add_b2") {
-        userState.set(chatId, { mode: "wait_add_b2", promptMsgId: msgId });
-        return editMsg(
-          chatId,
-          msgId,
-          "➕ <b>Add New Backblaze B2 Account</b>\n\n" +
-            "Ee format lo details pampu:\n" +
-            "<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>\n\n" +
-            "<i>(Security kosam nee message ventane auto-delete avuthundi & keys encrypted ga save avuthayi)</i>",
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
-      }
-
-      if (data === "manage_b2") {
-        if (!b2Accounts.length) await loadB2Accounts();
-        const ui = getManageB2UI();
-        return editMsg(chatId, msgId, ui.text, ui.buttons);
-      }
-
-      if (data.startsWith("del_b2_")) {
-        const idx = parseInt(data.replace("del_b2_", ""), 10);
-        if (!isNaN(idx) && b2Accounts[idx]) {
-          b2Accounts.splice(idx, 1);
-          b2Accounts.forEach((a, i) => (a.name = `B2_${i + 1}`));
-          await saveB2Accounts();
-        }
-        const ui = getManageB2UI();
-        return editMsg(chatId, msgId, "✅ <b>Account Deleted!</b>\n\n" + ui.text, ui.buttons);
-      }
-
-      if (data === "check_storage") {
-        if (!b2Accounts.length) await loadB2Accounts();
-        if (!b2Accounts.length) {
-          return editMsg(chatId, msgId, "❌ No B2 accounts connected yet.", [
-            [{ text: "➕ Add B2", callback_data: "add_b2" }],
-            [{ text: "⬅️ Back", callback_data: "cancel" }],
-          ]);
-        }
-        await editMsg(chatId, msgId, "⏳ <b>Checking live B2 storage...</b>");
-        const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
-        const lines = statuses.map((a) => {
-          if (!a.ok) return `• <b>${a.name}</b>: ❌ ${esc(a.error)}`;
-          const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
-          return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB} GB</b> | Free: <b>${a.freeGB} GB</b>`;
-        });
-        return editMsg(
-          chatId,
-          msgId,
-          `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
-          [
-            [{ text: "🔄 Refresh", callback_data: "check_storage" }],
-            [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
-          ]
-        );
-      }
-
-      if (data === "check_queue") {
-        const activeTxt = currentJob ? `▶️ <b>Running:</b> ${esc(currentJob.movieTitle)}\n\n` : "💤 Currently idle.\n\n";
-        const qList = jobQueue.length
-          ? jobQueue.map((j, i) => `${i + 1}. ${esc(j.movieTitle)}`).join("\n")
-          : "Queue empty.";
-        return editMsg(
-          chatId,
-          msgId,
-          `📋 <b>Upload Queue Status</b>\n\n${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}`,
-          [
-            [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all" }],
-            [
-              { text: "🔄 Refresh", callback_data: "check_queue" },
-              { text: "⬅️ Main Menu", callback_data: "cancel" },
-            ],
-          ]
-        );
-      }
-
-      if (data === "mode_extract") {
-        userState.set(chatId, { mode: "extract", promptMsgId: msgId });
-        return editMsg(
-          chatId,
-          msgId,
-          "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
-      }
-
-      if (data === "mode_b2" || data === "back_to_movie") {
-        userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: msgId });
-        return editMsg(
-          chatId,
-          msgId,
-          "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie file(s) forward chey (up to 4 GB). Bot automatic ga best B2 account select chestundi.",
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
-      }
-
-      if (!state) {
-        return editMsg(chatId, msgId, "⚠️ Session expired.\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
-      }
-
-      if (data === "queue_movie" || data === "queue_skip_audio") {
-        const audioIds = data === "queue_skip_audio" ? [] : state.audioIds;
-        jobQueue.push({
-          chatId,
-          movieMsgId: state.movieMsgId,
-          movieTitle: state.movieTitle,
-          fileSize: state.fileSize,
-          audioIds,
-        });
-
-        const pos = jobQueue.length;
-        userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: null });
-
-        await editMsg(
-          chatId,
-          msgId,
-          `✅ <b>Added to Queue (#${pos}):</b> ${esc(state.movieTitle)}\n\n` +
-            `👉 Inko movie forward cheyyalante direct ga pampu, leda /cancel tho stop chey.`
-        );
-        processQueue();
-        return;
-      }
-      return;
-    }
-
-    // 2. NORMAL MESSAGES
-    const msg = req.body.message;
-    if (!msg) return;
-
-    const chatId = msg.chat.id;
-    const msgId = msg.message_id;
-    const userId = String(msg.from?.id || "");
-    const text = (msg.text || "").trim();
-
-    if (ADMIN_ID && userId !== String(ADMIN_ID)) {
-      return sendMsg(chatId, "❌ Access denied.");
-    }
-
-    if (text === "/start") {
-      userState.delete(chatId);
-      return sendMsg(chatId, MAIN_MENU_TEXT, MAIN_MENU_BTN);
-    }
-
-    if (text === "/cancel") {
-      const waitMsg = await sendMsg(chatId, "⏳ <b>Stopping running jobs & clearing queue...</b>");
-      return cancelAllJobs(chatId, waitMsg?.result?.message_id);
-    }
-
-    if (text === "/addb2") {
-      const sent = await sendMsg(
-        chatId,
-        "➕ <b>Add New Backblaze B2 Account</b>\n\n" +
-          "Ee format lo details pampu:\n" +
-          "<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>\n\n" +
-          "<i>(Auto-delete avuthundi & encrypted ga save avuthundi)</i>",
-        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-      );
-      userState.set(chatId, { mode: "wait_add_b2", promptMsgId: sent?.result?.message_id });
-      return;
-    }
-
-    if (text === "/extract") {
-      const sent = await sendMsg(
-        chatId,
-        "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
-        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-      );
-      userState.set(chatId, { mode: "extract", promptMsgId: sent?.result?.message_id });
-      return;
-    }
-
-    if (text === "/b2") {
-      const sent = await sendMsg(
-        chatId,
-        "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie file(s) forward chey (up to 4 GB). Bot automatic ga best B2 account select chestundi.",
-        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-      );
-      userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
-      return;
-    }
-
-    if (text === "/storage") {
-      if (!b2Accounts.length) await loadB2Accounts();
-      if (!b2Accounts.length) {
-        return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
-      }
-      const wait = await sendMsg(chatId, "⏳ <b>Checking live B2 storage...</b>");
-      const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
-      const lines = statuses.map((a) => {
-        if (!a.ok) return `• <b>${a.name}</b>: ❌ ${esc(a.error)}`;
-        const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
-        return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB} GB</b> | Free: <b>${a.freeGB} GB</b>`;
-      });
-      return editMsg(
-        chatId,
-        wait?.result?.message_id,
-        `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
-        [
-          [{ text: "🔄 Refresh", callback_data: "check_storage" }],
-          [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
-        ]
-      );
-    }
-
-    if (text === "/queue") {
-      const activeTxt = currentJob ? `▶️ <b>Running:</b> ${esc(currentJob.movieTitle)}\n\n` : "💤 Currently idle.\n\n";
-      const qList = jobQueue.length
-        ? jobQueue.map((j, i) => `${i + 1}. ${esc(j.movieTitle)}`).join("\n")
-        : "Queue empty.";
-      return sendMsg(
-        chatId,
-        `📋 <b>Upload Queue Status</b>\n\n${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}`,
-        [
-          [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all" }],
-          [
-            { text: "🔄 Refresh", callback_data: "check_queue" },
-            { text: "⬅️ Main Menu", callback_data: "cancel" },
-          ],
-        ]
-      );
-    }
-
-    const state = userState.get(chatId);
-
-    // Handle Adding New B2 Account directly in Bot
-    if (state?.mode === "wait_add_b2" && text && !text.startsWith("/")) {
-      await deleteMsg(chatId, msgId);
-      const parts = text.split("|").map((s) => s.trim());
-      if (parts.length !== 3) {
-        return updateOrSend(
-          chatId,
-          state,
-          "❌ <b>Wrong format!</b> Ila pampu:\n<code>KEY_ID | APPLICATION_KEY | BUCKET_NAME</code>",
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
-      }
-
-      const newAcc = {
-        name: `B2_${b2Accounts.length + 1}`,
-        keyId: parts[0],
-        appKey: parts[1],
-        bucket: parts[2],
-      };
-
-      await updateOrSend(chatId, state, "⏳ <b>Verifying B2 credentials...</b>");
-      const check = await checkAccountStorage(newAcc);
-      if (!check.ok) {
-        return updateOrSend(
-          chatId,
-          state,
-          `❌ <b>Verification Failed:</b> ${esc(check.error)}\n\nKeys & Bucket name check chesi malli pampu:`,
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
-      }
-
-      b2Accounts.push(newAcc);
-      await saveB2Accounts();
-      userState.delete(chatId);
-
-      return updateOrSend(
-        chatId,
-        state,
-        `✅ <b>${newAcc.name} Connected & Saved!</b>\n\n` +
-          `🪣 Bucket: <code>${esc(newAcc.bucket)}</code>\n` +
-          `📊 Used: <b>${check.usedGB} GB</b> | Free: <b>${check.freeGB} GB</b>\n` +
-          `🔒 Keys encrypted & message deleted.`,
-        MAIN_MENU_BTN
-      );
-    }
-
-    const media = msg.video || msg.document || msg.audio;
-    if (media) {
-      const fileName = media.file_name || "Movie.mkv";
-      const fileSize = media.file_size || 0;
-      const captionFirstLine = (msg.caption || "").split("\n")[0].trim();
-      const movieTitle = captionFirstLine || fileName.replace(/\.[^/.]+$/, "");
-
-      if (!state) {
-        return sendMsg(chatId, "⚠️ Mundhu option select chey:", MAIN_MENU_BTN);
-      }
-
-      if (state.mode === "extract") {
-        await updateOrSend(chatId, state, `⏳ <b>Audio Extraction started...</b>\n🎬 ${esc(movieTitle)}`);
-        const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
-          chat_id: String(chatId),
-          message_id: String(msgId),
-          movie_title: movieTitle,
-        });
-        if (!gh.ok) {
-          await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
-        }
-        userState.delete(chatId);
-        return;
-      }
-
-      if (state.mode === "b2_wait_movie") {
-        const newState = {
-          mode: "b2_wait_audios",
-          movieMsgId: msgId,
-          movieTitle,
-          fileSize,
-          audioIds: [],
-          promptMsgId: null,
-        };
-        const ui = getAudioStepUI(newState);
-        const sent = await sendMsg(chatId, ui.text, ui.buttons);
-        newState.promptMsgId = sent?.result?.message_id;
-        userState.set(chatId, newState);
-        return;
-      }
-
-      if (state.mode === "b2_wait_audios") {
-        state.audioIds.push(String(msgId));
-        const ui = getAudioStepUI(state);
-        return updateOrSend(chatId, state, `🎧 Audio #${state.audioIds.length} added!\n\n` + ui.text, ui.buttons);
-      }
-    }
-  } catch (err) {
-    console.error("Webhook Error:", err);
-  }
-});
-
-app.get("/set-webhook", async (req, res) => {
-  const renderUrl = process.env.RENDER_EXTERNAL_URL || req.query.url;
-  if (!renderUrl) return res.status(400).send("Pass ?url=https://your-app.onrender.com");
-  const webhookUrl = `${renderUrl.replace(/\/$/, "")}/webhook/${BOT_TOKEN}`;
-  const tgRes = await fetch(`${TG_API}/setWebhook?url=${encodeURIComponent(webhookUrl)}`);
-  res.json(await tgRes.json());
-});
-
-const PORT = process.env.PORT || 3000;
-loadB2Accounts().then(() => {
-  app.listen(PORT, () => console.log(`Bot listening on port ${PORT}`));
-});
+name: Telegram to Backblaze B2 (Ultra-Fast HD + 480p Data Saver)
+
+on:
+  workflow_dispatch:
+    inputs:
+      chat_id:
+        required: true
+      movie_msg_id:
+        required: true
+      audio_msg_ids:
+        required: true
+      movie_title:
+        required: true
+      b2_key_id:
+        required: true
+      b2_app_key:
+        required: true
+      b2_bucket:
+        required: true
+      callback_url:
+        required: false
+        default: ""
+
+jobs:
+  upload-to-b2:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mask Temporary B2 Keys
+        run: |
+          echo "::add-mask::${{ inputs.b2_key_id }}"
+          echo "::add-mask::${{ inputs.b2_app_key }}"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-telethon-rclone
+
+      - name: Install dependencies
+        run: pip install -q telethon cryptg FastTelethonhelper
+
+      - name: Install FFmpeg & Rclone
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          curl -s https://rclone.org/install.sh | sudo bash
+
+      - name: Download, Clean, Fast-Convert 480p & Ultra-Fast Upload to B2
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          SRC_CHAT_ID: ${{ inputs.chat_id }}
+          MOVIE_MSG_ID: ${{ inputs.movie_msg_id }}
+          AUDIO_MSG_IDS: ${{ inputs.audio_msg_ids }}
+          MOVIE_TITLE: ${{ inputs.movie_title }}
+          B2_KEY_ID: ${{ inputs.b2_key_id }}
+          B2_APP_KEY: ${{ inputs.b2_app_key }}
+          B2_BUCKET: ${{ inputs.b2_bucket }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
+        run: |
+          python3 - <<'EOF'
+          import os, re, json, time, asyncio, subprocess, urllib.request
+          from telethon import TelegramClient
+          from FastTelethonhelper import fast_download
+
+          API_ID = int(os.environ["TG_API_ID"])
+          API_HASH = os.environ["TG_API_HASH"]
+          BOT_TOKEN = os.environ["BOT_TOKEN"]
+          SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
+          MOVIE_MSG_ID = int(os.environ["MOVIE_MSG_ID"])
+          RAW_AUDIO_IDS = os.environ["AUDIO_MSG_IDS"].strip()
+          AUDIO_MSG_IDS = [] if RAW_AUDIO_IDS == "none" else [int(x.strip()) for x in RAW_AUDIO_IDS.split(",") if x.strip()]
+
+          B2_KEY_ID = os.environ["B2_KEY_ID"].strip()
+          B2_APP_KEY = os.environ["B2_APP_KEY"].strip()
+          B2_BUCKET = os.environ["B2_BUCKET"].strip()
+
+          def clean_title(text):
+              text = re.sub(r'@\w+', '', text)
+              text = re.sub(r'(https?://\S+|t\.me/\S+|www\.\S+)', '', text, flags=re.I)
+              text = re.sub(r'^[\W_]*(?:file\s*name|fɪʟᴇɴᴀᴍᴇ)\s*[:\-–—]?\s*', '', text, flags=re.I)
+              text = re.sub(r'\b(join\s+in\s+telegram|join\s+with\s+us|telegram|team\s+movies)\b', '', text, flags=re.I)
+              text = re.sub(r'\.(mkv|mp4|avi|mov)$', '', text, flags=re.I)
+              text = re.sub(r'^[\s\-–—:|._]+|[\s\-–—:|._]+$', '', text)
+              text = re.sub(r'\s{2,}', ' ', text).strip()
+              return text or "Movie"
+
+          CLEAN_TITLE = clean_title(os.environ["MOVIE_TITLE"])
+          SAFE_FILE_TITLE = re.sub(r'[\\/*?:"<>|]', "", CLEAN_TITLE).strip()
+
+          LANG_MAP = {
+              "tel": ("tel", "Telugu"), "te": ("tel", "Telugu"), "telugu": ("tel", "Telugu"),
+              "tam": ("tam", "Tamil"), "ta": ("tam", "Tamil"), "tamil": ("tam", "Tamil"),
+              "hin": ("hin", "Hindi"), "hi": ("hin", "Hindi"), "hindi": ("hin", "Hindi"),
+              "mal": ("mal", "Malayalam"), "ml": ("mal", "Malayalam"), "malayalam": ("mal", "Malayalam"),
+              "kan": ("kan", "Kannada"), "kn": ("kan", "Kannada"), "kannada": ("kan", "Kannada"),
+              "eng": ("eng", "English"), "en": ("eng", "English"), "english": ("eng", "English"),
+          }
+
+          LANG_REGEX = re.compile(
+              r'\b(Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng)\b', re.I
+          )
+
+          def detect_lang_from_text(text):
+              m = LANG_REGEX.search(text or "")
+              if m:
+                  return LANG_MAP.get(m.group(1).lower(), ("und", "Unknown"))
+              return ("und", "Unknown")
+
+          def probe_file(path):
+              return json.loads(subprocess.check_output([
+                  "ffprobe", "-v", "quiet", "-print_format", "json",
+                  "-show_streams", path
+              ]))
+
+          def format_audio_desc(st):
+              codec = (st.get("codec_name") or "AUDIO").upper()
+              ch = st.get("channels")
+              ch_str = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("2.0" if ch == 2 else (f"{ch}ch" if ch else "")))
+              parts = [p for p in [codec, ch_str] if p]
+              return " ".join(parts)
+
+          async def upload_with_rclone(local_path, file_name, label, status_msg):
+              total_bytes = os.path.getsize(local_path)
+              size_gb = round(total_bytes / (1024 ** 3), 2)
+
+              await status_msg.edit(
+                  f"🚀 **Ultra-Fast Uploading {label} to B2...**\n"
+                  f"🎬 `{file_name}`\n"
+                  f"🪣 Bucket: `{B2_BUCKET}`\n"
+                  f"📦 Size: `{size_gb} GB`"
+              )
+
+              env = os.environ.copy()
+              env["RCLONE_CONFIG_B2_TYPE"] = "b2"
+              env["RCLONE_CONFIG_B2_ACCOUNT"] = B2_KEY_ID
+              env["RCLONE_CONFIG_B2_KEY"] = B2_APP_KEY
+
+              cmd = [
+                  "rclone", "copyto", local_path, f"b2:{B2_BUCKET}/{file_name}",
+                  "--b2-chunk-size", "64M",
+                  "--b2-upload-cutoff", "64M",
+                  "--transfers", "16",
+                  "--stats", "3s",
+                  "--stats-one-line",
+                  "-v"
+              ]
+
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd,
+                  stdout=asyncio.subprocess.PIPE,
+                  stderr=asyncio.subprocess.PIPE,
+                  env=env
+              )
+
+              last_edit = 0
+              while True:
+                  line = await proc.stderr.readline()
+                  if not line:
+                      break
+                  txt = line.decode("utf-8", errors="ignore").strip()
+                  m = re.search(r'(\d+)%.*?,\s*([\d.]+\s*\w+/s)', txt)
+                  now = time.time()
+                  if m and (now - last_edit >= 3):
+                      last_edit = now
+                      pct = int(m.group(1))
+                      speed = m.group(2)
+                      filled = pct // 10
+                      bar = "█" * filled + "░" * (10 - filled)
+                      try:
+                          await status_msg.edit(
+                              f"🚀 **Uploading {label} to B2...**\n"
+                              f"🎬 `{file_name}`\n"
+                              f"🪣 Bucket: `{B2_BUCKET}`\n\n"
+                              f"`[{bar}]` **{pct}%**\n"
+                              f"📦 Size: `{size_gb} GB` • ⚡ `{speed}`"
+                          )
+                      except Exception:
+                          pass
+
+              rc = await proc.wait()
+              if rc != 0:
+                  raise RuntimeError(f"rclone upload failed with code {rc}")
+              return size_gb
+
+          async def main():
+              t0 = time.time()
+              os.makedirs("work", exist_ok=True)
+              client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+              mode_txt = f"Mux ({len(AUDIO_MSG_IDS)} audio) + 480p + B2" if AUDIO_MSG_IDS else "HD + 480p Data Saver + B2"
+              status_msg = await client.send_message(
+                  SRC_CHAT_ID,
+                  f"⚡ **Workflow Started ({mode_txt})**\n🎬 `{CLEAN_TITLE}`\n\n⏳ Connecting to Telegram..."
+              )
+
+              try:
+                  # 1. Download Movie
+                  movie_msg = await client.get_messages(SRC_CHAT_ID, ids=MOVIE_MSG_ID)
+                  if not movie_msg or not movie_msg.media:
+                      await status_msg.edit("❌ Movie file dorakaledu.")
+                      return
+
+                  file_size = getattr(movie_msg.file, "size", 0) or 0
+                  if file_size > 4 * 1024 * 1024 * 1024:
+                      gb = round(file_size / (1024 ** 3), 2)
+                      await status_msg.edit(f"❌ File too large ({gb} GB). Max 4 GB matrame.")
+                      return
+
+                  await status_msg.edit(f"⬇️ **Downloading Movie...**\n🎬 `{CLEAN_TITLE}`")
+                  movie_file = await fast_download(client, movie_msg, reply=status_msg, download_folder="work/")
+
+                  movie_probe = probe_file(movie_file)
+                  movie_streams = movie_probe.get("streams", [])
+                  sub_streams = [s for s in movie_streams if s.get("codec_type") == "subtitle"]
+
+                  # 2. Download Custom Audios (if any)
+                  custom_audios = []
+                  if AUDIO_MSG_IDS:
+                      for idx, a_id in enumerate(AUDIO_MSG_IDS, start=1):
+                          a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
+                          if not a_msg or not a_msg.media:
+                              continue
+                          await status_msg.edit(f"⬇️ **Downloading Audio ({idx}/{len(AUDIO_MSG_IDS)})...**")
+                          a_path = await fast_download(client, a_msg, reply=status_msg, download_folder="work/")
+                          a_probe = probe_file(a_path)
+                          a_st = next((s for s in a_probe.get("streams", []) if s.get("codec_type") == "audio"), {})
+                          hint = f"{os.path.basename(a_path)} {a_msg.text or ''}"
+                          iso, lang_name = detect_lang_from_text(hint)
+                          if iso == "und":
+                              code = (a_st.get("tags", {}).get("language") or "").lower()
+                              iso, lang_name = LANG_MAP.get(code, ("und", f"Track {idx}"))
+                          desc = format_audio_desc(a_st)
+                          custom_audios.append((a_path, iso, lang_name, desc))
+
+                  # 3. Clean Metadata & Remux Main HD File
+                  await status_msg.edit(f"⚙️ **Step 1/3: Cleaning Metadata & Remuxing HD...**\n🎬 `{CLEAN_TITLE}`")
+                  out_name = f"{SAFE_FILE_TITLE}.mkv"
+                  out_mkv = f"work/{out_name}"
+
+                  cmd = ["ffmpeg", "-y", "-i", movie_file]
+                  for a_path, _, _, _ in custom_audios:
+                      cmd += ["-i", a_path]
+
+                  cmd += ["-map", "0:v:0"]
+
+                  audio_meta = []
+                  if custom_audios:
+                      for i, (_, iso, lang_name, desc) in enumerate(custom_audios):
+                          cmd += ["-map", f"{i+1}:a:0"]
+                          audio_meta.append((iso, lang_name, desc))
+                  else:
+                      orig_audios = [s for s in movie_streams if s.get("codec_type") == "audio"]
+                      title_langs = [LANG_MAP[m.lower()] for m in LANG_REGEX.findall(CLEAN_TITLE) if m.lower() in LANG_MAP]
+                      for i, st in enumerate(orig_audios):
+                          cmd += ["-map", f"0:a:{i}"]
+                          tags = st.get("tags", {}) or {}
+                          code = (tags.get("language") or "").lower()
+                          if code in LANG_MAP:
+                              iso, lang_name = LANG_MAP[code]
+                          else:
+                              iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                              if iso == "und":
+                                  iso, lang_name = title_langs[i] if i < len(title_langs) else ("und", f"Track {i+1}")
+                          audio_meta.append((iso, lang_name, format_audio_desc(st)))
+
+                  cmd += ["-map", "0:s?"]
+                  cmd += ["-map_metadata", "-1", "-c:v", "copy", "-c:a", "copy"]
+
+                  for i, st in enumerate(sub_streams):
+                      s_codec = (st.get("codec_name") or "").lower()
+                      cmd += [f"-c:s:{i}", "srt" if s_codec == "mov_text" else "copy"]
+
+                  cmd += ["-metadata", f"title={CLEAN_TITLE}"]
+
+                  for i, (iso, lang_name, desc) in enumerate(audio_meta):
+                      track_label = f"{CLEAN_TITLE} - {lang_name} ({desc})" if desc else f"{CLEAN_TITLE} - {lang_name}"
+                      cmd += [
+                          f"-metadata:s:a:{i}", f"language={iso}",
+                          f"-metadata:s:a:{i}", f"title={track_label}"
+                      ]
+
+                  for i, st in enumerate(sub_streams):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      if code in LANG_MAP:
+                          iso, lang_name = LANG_MAP[code]
+                      else:
+                          iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                          if iso == "und":
+                              iso, lang_name = ("eng", "English")
+                      cmd += [
+                          f"-metadata:s:s:{i}", f"language={iso}",
+                          f"-metadata:s:s:{i}", f"title={CLEAN_TITLE} - {lang_name} Subtitle"
+                      ]
+
+                  cmd.append(out_mkv)
+                  subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                  if os.path.exists(movie_file):
+                      os.remove(movie_file)
+                  for a_path, _, _, _ in custom_audios:
+                      if os.path.exists(a_path):
+                          os.remove(a_path)
+
+                  # 4. Ultra-Fast Upload Main HD File to B2
+                  hd_size_gb = await upload_with_rclone(out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
+
+                  # 5. Fast Convert to Sharp 480p Data Saver (Dolby Digital Plus 192kbps)
+                  await status_msg.edit(
+                      f"⚡ **Step 2/3: Converting to Sharp 480p Data Saver...**\n"
+                      f"🎬 `{CLEAN_TITLE}`\n"
+                      f"🎧 Audio: Dolby EAC3 (192kbps) • 🎞 High-Quality 480p\n\n"
+                      f"⏳ Idi 4–5 mins lo complete avuthundi..."
+                  )
+                  out_480_name = f"{SAFE_FILE_TITLE} - 480p DataSaver.mkv"
+                  out_480_mkv = f"work/{out_480_name}"
+
+                  cmd_480 = [
+                      "ffmpeg", "-y", "-i", out_mkv,
+                      "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
+                      "-map_metadata", "0",
+                      "-vf", "scale=-2:480",
+                      "-c:v", "libx264", "-preset", "faster", "-crf", "26",
+                      "-maxrate", "600k", "-bufsize", "1200k",
+                      "-threads", "0",
+                      "-pix_fmt", "yuv420p",
+                      "-c:a", "eac3", "-b:a", "192k",
+                      "-c:s", "copy",
+                      out_480_mkv
+                  ]
+                  await asyncio.to_thread(
+                      subprocess.run, cmd_480, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                  )
+
+                  if os.path.exists(out_mkv):
+                      os.remove(out_mkv)
+
+                  # 6. Ultra-Fast Upload 480p Data Saver File to B2
+                  sd_size_gb = await upload_with_rclone(out_480_mkv, out_480_name, "File 2/2 (480p Data Saver)", status_msg)
+
+                  if os.path.exists(out_480_mkv):
+                      os.remove(out_480_mkv)
+
+                  total_time = round(time.time() - t0, 1)
+                  await status_msg.edit(
+                      f"✅ **Both Files Uploaded to B2 in {total_time}s!**\n\n"
+                      f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
+                      f"📱 **Data Saver:** `{out_480_name}` ({sd_size_gb} GB)\n"
+                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (HD: Original / 480p: Dolby 192kbps)\n"
+                      f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
+                      f"🪣 **Bucket:** `{B2_BUCKET}`\n\n"
+                      f"🔒 Temporary B2 keys cleared."
+                  )
+              except Exception as e:
+                  await status_msg.edit(f"❌ **Error:** `{e}`")
+                  raise
+              finally:
+                  await client.disconnect()
+                  cb_url = os.environ.get("CALLBACK_URL", "").strip()
+                  if cb_url:
+                      try:
+                          req = urllib.request.Request(cb_url, method="POST")
+                          urllib.request.urlopen(req, timeout=15)
+                      except Exception:
+                          pass
+
+          asyncio.run(main())
+          EOF
