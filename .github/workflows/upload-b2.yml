@@ -1,4 +1,4 @@
-name: Telegram to Backblaze B2 (Optional Audio Mux)
+name: Telegram to Backblaze B2 (Clean Metadata + Optional Audio Mux)
 
 on:
   workflow_dispatch:
@@ -41,11 +41,10 @@ jobs:
       - name: Install dependencies
         run: pip install -q telethon cryptg FastTelethonhelper b2sdk
 
-      - name: Install FFmpeg (only if audio muxing)
-        if: ${{ inputs.audio_msg_ids != 'none' }}
+      - name: Install FFmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: Download, Optional Mux & Upload to B2
+      - name: Download, Clean Metadata, Optional Mux & Upload to B2
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -59,7 +58,7 @@ jobs:
           B2_BUCKET: ${{ inputs.b2_bucket }}
         run: |
           python3 - <<'EOF'
-          import os, re, time, asyncio, subprocess
+          import os, re, json, time, asyncio, subprocess
           from telethon import TelegramClient
           from FastTelethonhelper import fast_download
           from b2sdk.v2 import InMemoryAccountInfo, B2Api
@@ -71,36 +70,64 @@ jobs:
           MOVIE_MSG_ID = int(os.environ["MOVIE_MSG_ID"])
           RAW_AUDIO_IDS = os.environ["AUDIO_MSG_IDS"].strip()
           AUDIO_MSG_IDS = [] if RAW_AUDIO_IDS == "none" else [int(x.strip()) for x in RAW_AUDIO_IDS.split(",") if x.strip()]
-          RAW_TITLE = os.environ["MOVIE_TITLE"]
 
           B2_KEY_ID = os.environ["B2_KEY_ID"].strip()
           B2_APP_KEY = os.environ["B2_APP_KEY"].strip()
           B2_BUCKET = os.environ["B2_BUCKET"].strip()
 
-          LANG_CODES = {
-              "telugu": ("tel", "Telugu"),
-              "tamil": ("tam", "Tamil"),
-              "hindi": ("hin", "Hindi"),
-              "malayalam": ("mal", "Malayalam"),
-              "kannada": ("kan", "Kannada"),
-              "english": ("eng", "English"),
+          def clean_title(text):
+              text = re.sub(r'@\w+', '', text)
+              text = re.sub(r'(https?://\S+|t\.me/\S+|www\.\S+)', '', text, flags=re.I)
+              text = re.sub(r'^[\W_]*(?:file\s*name|fɪʟᴇɴᴀᴍᴇ)\s*[:\-–—]?\s*', '', text, flags=re.I)
+              text = re.sub(r'\b(join\s+in\s+telegram|join\s+with\s+us|telegram|team\s+movies)\b', '', text, flags=re.I)
+              text = re.sub(r'\.(mkv|mp4|avi|mov)$', '', text, flags=re.I)
+              text = re.sub(r'^[\s\-–—:|._]+|[\s\-–—:|._]+$', '', text)
+              text = re.sub(r'\s{2,}', ' ', text).strip()
+              return text or "Movie"
+
+          CLEAN_TITLE = clean_title(os.environ["MOVIE_TITLE"])
+          SAFE_FILE_TITLE = re.sub(r'[\\/*?:"<>|]', "", CLEAN_TITLE).strip()
+
+          LANG_MAP = {
+              "tel": ("tel", "Telugu"), "te": ("tel", "Telugu"), "telugu": ("tel", "Telugu"),
+              "tam": ("tam", "Tamil"), "ta": ("tam", "Tamil"), "tamil": ("tam", "Tamil"),
+              "hin": ("hin", "Hindi"), "hi": ("hin", "Hindi"), "hindi": ("hin", "Hindi"),
+              "mal": ("mal", "Malayalam"), "ml": ("mal", "Malayalam"), "malayalam": ("mal", "Malayalam"),
+              "kan": ("kan", "Kannada"), "kn": ("kan", "Kannada"), "kannada": ("kan", "Kannada"),
+              "eng": ("eng", "English"), "en": ("eng", "English"), "english": ("eng", "English"),
           }
 
-          def detect_lang(text):
-              low = text.lower()
-              for key, val in LANG_CODES.items():
-                  if key in low:
-                      return val
-              return ("und", "Audio")
+          LANG_REGEX = re.compile(
+              r'\b(Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng)\b', re.I
+          )
+
+          def detect_lang_from_text(text):
+              m = LANG_REGEX.search(text or "")
+              if m:
+                  return LANG_MAP.get(m.group(1).lower(), ("und", "Unknown"))
+              return ("und", "Unknown")
+
+          def probe_file(path):
+              return json.loads(subprocess.check_output([
+                  "ffprobe", "-v", "quiet", "-print_format", "json",
+                  "-show_streams", path
+              ]))
+
+          def format_audio_desc(st):
+              codec = (st.get("codec_name") or "AUDIO").upper()
+              ch = st.get("channels")
+              ch_str = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("2.0" if ch == 2 else (f"{ch}ch" if ch else "")))
+              parts = [p for p in [codec, ch_str] if p]
+              return " ".join(parts)
 
           async def main():
               t0 = time.time()
               os.makedirs("work", exist_ok=True)
               client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
-              mode_txt = f"Mux ({len(AUDIO_MSG_IDS)} audio) + B2" if AUDIO_MSG_IDS else "Direct B2 Upload"
+              mode_txt = f"Mux ({len(AUDIO_MSG_IDS)} audio) + B2" if AUDIO_MSG_IDS else "Clean Metadata + B2"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"⚡ **Workflow Started ({mode_txt})**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
+                  f"⚡ **Workflow Started ({mode_txt})**\n🎬 `{CLEAN_TITLE}`\n\n⏳ Connecting to Telegram..."
               )
 
               try:
@@ -116,65 +143,117 @@ jobs:
                       await status_msg.edit(f"❌ File too large ({gb} GB). Max 4 GB matrame.")
                       return
 
-                  await status_msg.edit(f"⬇️ **Downloading Movie...**\n🎬 `{RAW_TITLE}`")
+                  await status_msg.edit(f"⬇️ **Downloading Movie...**\n🎬 `{CLEAN_TITLE}`")
                   movie_file = await fast_download(client, movie_msg, reply=status_msg, download_folder="work/")
 
-                  final_file = movie_file
-                  clean_name = re.sub(r'[\\/*?:"<>|]', "", os.path.basename(movie_file)).strip()
+                  movie_probe = probe_file(movie_file)
+                  movie_streams = movie_probe.get("streams", [])
+                  sub_streams = [s for s in movie_streams if s.get("codec_type") == "subtitle"]
 
-                  # 2. Optional: Download & Mux Custom Audios
+                  # 2. Download Custom Audios (if any)
+                  custom_audios = []
                   if AUDIO_MSG_IDS:
-                      audio_files = []
                       for idx, a_id in enumerate(AUDIO_MSG_IDS, start=1):
                           a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
                           if not a_msg or not a_msg.media:
                               continue
                           await status_msg.edit(f"⬇️ **Downloading Audio ({idx}/{len(AUDIO_MSG_IDS)})...**")
                           a_path = await fast_download(client, a_msg, reply=status_msg, download_folder="work/")
+                          a_probe = probe_file(a_path)
+                          a_st = next((s for s in a_probe.get("streams", []) if s.get("codec_type") == "audio"), {})
                           hint = f"{os.path.basename(a_path)} {a_msg.text or ''}"
-                          iso, label = detect_lang(hint)
-                          audio_files.append((a_path, iso, label))
+                          iso, lang_name = detect_lang_from_text(hint)
+                          if iso == "und":
+                              code = (a_st.get("tags", {}).get("language") or "").lower()
+                              iso, lang_name = LANG_MAP.get(code, ("und", f"Track {idx}"))
+                          desc = format_audio_desc(a_st)
+                          custom_audios.append((a_path, iso, lang_name, desc))
 
-                      if audio_files:
-                          await status_msg.edit(f"⚙️ **Adding {len(audio_files)} Audio Track(s)...**\n🎬 `{RAW_TITLE}`")
-                          base_name = os.path.splitext(re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE).strip())[0]
-                          clean_name = f"{base_name}.mkv"
-                          out_mkv = f"work/{clean_name}"
+                  # 3. Clean Metadata & Remux
+                  await status_msg.edit(f"⚙️ **Cleaning Metadata & Remuxing...**\n🎬 `{CLEAN_TITLE}`")
+                  out_name = f"{SAFE_FILE_TITLE}.mkv"
+                  out_mkv = f"work/{out_name}"
 
-                          cmd = ["ffmpeg", "-y", "-i", movie_file]
-                          for a_path, _, _ in audio_files:
-                              cmd += ["-i", a_path]
+                  cmd = ["ffmpeg", "-y", "-i", movie_file]
+                  for a_path, _, _, _ in custom_audios:
+                      cmd += ["-i", a_path]
 
-                          # Video + ONLY shared audios + optional subtitles
-                          cmd += ["-map", "0:v:0"]
-                          for i in range(len(audio_files)):
-                              cmd += ["-map", f"{i+1}:a:0"]
-                          cmd += ["-map", "0:s?"]
+                  # Map video
+                  cmd += ["-map", "0:v:0"]
 
-                          cmd += ["-map_metadata", "-1", "-c", "copy"]
-                          for i, (_, iso, label) in enumerate(audio_files):
-                              cmd += [
-                                  f"-metadata:s:a:{i}", f"language={iso}",
-                                  f"-metadata:s:a:{i}", f"title={label}"
-                              ]
+                  # Map audio (custom audios OR original movie audios)
+                  audio_meta = []
+                  if custom_audios:
+                      for i, (_, iso, lang_name, desc) in enumerate(custom_audios):
+                          cmd += ["-map", f"{i+1}:a:0"]
+                          audio_meta.append((iso, lang_name, desc))
+                  else:
+                      orig_audios = [s for s in movie_streams if s.get("codec_type") == "audio"]
+                      title_langs = [LANG_MAP[m.lower()] for m in LANG_REGEX.findall(CLEAN_TITLE) if m.lower() in LANG_MAP]
+                      for i, st in enumerate(orig_audios):
+                          cmd += ["-map", f"0:a:{i}"]
+                          tags = st.get("tags", {}) or {}
+                          code = (tags.get("language") or "").lower()
+                          if code in LANG_MAP:
+                              iso, lang_name = LANG_MAP[code]
+                          else:
+                              iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                              if iso == "und":
+                                  iso, lang_name = title_langs[i] if i < len(title_langs) else ("und", f"Track {i+1}")
+                          audio_meta.append((iso, lang_name, format_audio_desc(st)))
 
-                          cmd.append(out_mkv)
-                          subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  # Map subtitles
+                  cmd += ["-map", "0:s?"]
 
-                          # Free disk space before B2 upload
-                          if os.path.exists(movie_file):
-                              os.remove(movie_file)
-                          for a_path, _, _ in audio_files:
-                              if os.path.exists(a_path):
-                                  os.remove(a_path)
+                  # Strip ALL old promo metadata
+                  cmd += ["-map_metadata", "-1", "-c:v", "copy", "-c:a", "copy"]
 
-                          final_file = out_mkv
+                  # Handle subtitle codecs safely for MKV
+                  for i, st in enumerate(sub_streams):
+                      s_codec = (st.get("codec_name") or "").lower()
+                      cmd += [f"-c:s:{i}", "srt" if s_codec == "mov_text" else "copy"]
 
-                  # 3. Upload to Backblaze B2
-                  size_gb = round(os.path.getsize(final_file) / (1024 ** 3), 2)
+                  # Set clean container title
+                  cmd += ["-metadata", f"title={CLEAN_TITLE}"]
+
+                  # Set clean audio track metadata: "Movie Name - Language (Codec Ch)"
+                  for i, (iso, lang_name, desc) in enumerate(audio_meta):
+                      track_label = f"{CLEAN_TITLE} - {lang_name} ({desc})" if desc else f"{CLEAN_TITLE} - {lang_name}"
+                      cmd += [
+                          f"-metadata:s:a:{i}", f"language={iso}",
+                          f"-metadata:s:a:{i}", f"title={track_label}"
+                      ]
+
+                  # Set clean subtitle track metadata: "Movie Name - Language Subtitle"
+                  for i, st in enumerate(sub_streams):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      if code in LANG_MAP:
+                          iso, lang_name = LANG_MAP[code]
+                      else:
+                          iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                          if iso == "und":
+                              iso, lang_name = ("eng", "English")
+                      cmd += [
+                          f"-metadata:s:s:{i}", f"language={iso}",
+                          f"-metadata:s:s:{i}", f"title={CLEAN_TITLE} - {lang_name} Subtitle"
+                      ]
+
+                  cmd.append(out_mkv)
+                  subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+                  # Free disk space before B2 upload
+                  if os.path.exists(movie_file):
+                      os.remove(movie_file)
+                  for a_path, _, _, _ in custom_audios:
+                      if os.path.exists(a_path):
+                          os.remove(a_path)
+
+                  # 4. Upload to Backblaze B2
+                  size_gb = round(os.path.getsize(out_mkv) / (1024 ** 3), 2)
                   await status_msg.edit(
                       f"☁️ **Uploading to Backblaze B2...**\n"
-                      f"🎬 `{clean_name}`\n"
+                      f"🎬 `{out_name}`\n"
                       f"🪣 Bucket: `{B2_BUCKET}`\n"
                       f"📦 Size: `{size_gb} GB`"
                   )
@@ -183,17 +262,17 @@ jobs:
                   b2_api = B2Api(info)
                   b2_api.authorize_account("production", B2_KEY_ID, B2_APP_KEY)
                   bucket = b2_api.get_bucket_by_name(B2_BUCKET)
-                  bucket.upload_local_file(local_file=final_file, file_name=clean_name)
+                  bucket.upload_local_file(local_file=out_mkv, file_name=out_name)
 
-                  if os.path.exists(final_file):
-                      os.remove(final_file)
+                  if os.path.exists(out_mkv):
+                      os.remove(out_mkv)
 
                   total_time = round(time.time() - t0, 1)
-                  extra_line = f"🎧 Custom Audios Added: `{len(AUDIO_MSG_IDS)}`\n" if AUDIO_MSG_IDS else ""
                   await status_msg.edit(
                       f"✅ **B2 Upload Done in {total_time}s!**\n"
-                      f"🎬 `{clean_name}`\n"
-                      f"{extra_line}"
+                      f"🎬 `{out_name}`\n"
+                      f"🎧 Audio Tracks: `{len(audio_meta)}` (Clean)\n"
+                      f"💬 Subtitles: `{len(sub_streams)}` (Clean)\n"
                       f"🪣 **Bucket:** `{B2_BUCKET}`\n"
                       f"📦 **Size:** `{size_gb} GB`\n\n"
                       f"🔒 Temporary B2 keys cleared."
