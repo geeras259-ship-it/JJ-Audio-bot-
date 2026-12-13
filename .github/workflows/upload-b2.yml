@@ -1,4 +1,4 @@
-name: Telegram to Backblaze B2 (HD + 480p Data Saver)
+name: Telegram to Backblaze B2 (Ultra-Fast HD + 480p Data Saver)
 
 on:
   workflow_dispatch:
@@ -36,15 +36,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-telethon-b2
+          key: ${{ runner.os }}-pip-telethon-rclone
 
       - name: Install dependencies
-        run: pip install -q telethon cryptg FastTelethonhelper b2sdk
+        run: pip install -q telethon cryptg FastTelethonhelper
 
-      - name: Install FFmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install FFmpeg & Rclone
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          curl -s https://rclone.org/install.sh | sudo bash
 
-      - name: Download, Clean, Convert 480p & Upload Both to B2
+      - name: Download, Clean, Fast-Convert 480p & Ultra-Fast Upload to B2
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -61,7 +63,6 @@ jobs:
           import os, re, json, time, asyncio, subprocess
           from telethon import TelegramClient
           from FastTelethonhelper import fast_download
-          from b2sdk.v2 import InMemoryAccountInfo, B2Api, AbstractProgressListener
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -120,76 +121,68 @@ jobs:
               parts = [p for p in [codec, ch_str] if p]
               return " ".join(parts)
 
-          async def upload_to_b2(bucket, local_path, file_name, label, status_msg):
+          async def upload_with_rclone(local_path, file_name, label, status_msg):
               total_bytes = os.path.getsize(local_path)
               size_gb = round(total_bytes / (1024 ** 3), 2)
-              loop = asyncio.get_running_loop()
-
-              class TelegramB2Progress(AbstractProgressListener):
-                  def __init__(self):
-                      super().__init__()
-                      self.total = total_bytes
-                      self.start_time = time.time()
-                      self.last_update = 0
-
-                  def set_total_bytes(self, total_byte_count):
-                      if total_byte_count:
-                          self.total = total_byte_count
-
-                  def bytes_completed(self, byte_count):
-                      now = time.time()
-                      if now - self.last_update < 4 and byte_count < self.total:
-                          return
-                      self.last_update = now
-                      pct = min((byte_count / self.total) * 100, 100) if self.total else 0
-                      done_gb = byte_count / (1024 ** 3)
-                      elapsed = max(now - self.start_time, 0.1)
-                      speed_mb = (byte_count / (1024 * 1024)) / elapsed
-                      filled = int(pct // 10)
-                      bar = "█" * filled + "░" * (10 - filled)
-                      text = (
-                          f"☁️ **Uploading {label} to B2...**\n"
-                          f"🎬 `{file_name}`\n"
-                          f"🪣 Bucket: `{B2_BUCKET}`\n\n"
-                          f"`[{bar}]` **{pct:.1f}%**\n"
-                          f"📦 `{done_gb:.2f} GB / {size_gb} GB` • ⚡ `{speed_mb:.1f} MB/s`"
-                      )
-                      asyncio.run_coroutine_threadsafe(self._safe_edit(text), loop)
-
-                  async def _safe_edit(self, text):
-                      try:
-                          await status_msg.edit(text)
-                      except Exception:
-                          pass
-
-                  def close(self):
-                      pass
 
               await status_msg.edit(
-                  f"☁️ **Starting {label} Upload to B2...**\n"
+                  f"🚀 **Ultra-Fast Uploading {label} to B2...**\n"
                   f"🎬 `{file_name}`\n"
                   f"🪣 Bucket: `{B2_BUCKET}`\n"
                   f"📦 Size: `{size_gb} GB`"
               )
 
-              listener = TelegramB2Progress()
-              for attempt in range(3):
-                  try:
-                      await asyncio.to_thread(
-                          bucket.upload_local_file,
-                          local_file=local_path,
-                          file_name=file_name,
-                          progress_listener=listener
-                      )
-                      return size_gb
-                  except Exception as up_err:
-                      if "Too many requests" in str(up_err) and attempt < 2:
+              env = os.environ.copy()
+              env["RCLONE_CONFIG_B2_TYPE"] = "b2"
+              env["RCLONE_CONFIG_B2_ACCOUNT"] = B2_KEY_ID
+              env["RCLONE_CONFIG_B2_KEY"] = B2_APP_KEY
+
+              cmd = [
+                  "rclone", "copyto", local_path, f"b2:{B2_BUCKET}/{file_name}",
+                  "--b2-chunk-size", "64M",
+                  "--b2-upload-cutoff", "64M",
+                  "--transfers", "16",
+                  "--stats", "3s",
+                  "--stats-one-line",
+                  "-v"
+              ]
+
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd,
+                  stdout=asyncio.subprocess.PIPE,
+                  stderr=asyncio.subprocess.PIPE,
+                  env=env
+              )
+
+              last_edit = 0
+              while True:
+                  line = await proc.stderr.readline()
+                  if not line:
+                      break
+                  txt = line.decode("utf-8", errors="ignore").strip()
+                  m = re.search(r'(\d+)%.*?,\s*([\d.]+\s*\w+/s)', txt)
+                  now = time.time()
+                  if m and (now - last_edit >= 3):
+                      last_edit = now
+                      pct = int(m.group(1))
+                      speed = m.group(2)
+                      filled = pct // 10
+                      bar = "█" * filled + "░" * (10 - filled)
+                      try:
                           await status_msg.edit(
-                              f"⏳ B2 rate limit hit ({label}), retrying in 15s (Attempt {attempt+2}/3)..."
+                              f"🚀 **Uploading {label} to B2...**\n"
+                              f"🎬 `{file_name}`\n"
+                              f"🪣 Bucket: `{B2_BUCKET}`\n\n"
+                              f"`[{bar}]` **{pct}%**\n"
+                              f"📦 Size: `{size_gb} GB` • ⚡ `{speed}`"
                           )
-                          await asyncio.sleep(15)
-                      else:
-                          raise
+                      except Exception:
+                          pass
+
+              rc = await proc.wait()
+              if rc != 0:
+                  raise RuntimeError(f"rclone upload failed with code {rc}")
+              return size_gb
 
           async def main():
               t0 = time.time()
@@ -304,29 +297,21 @@ jobs:
                   cmd.append(out_mkv)
                   subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                  # Remove raw downloaded files to save disk space
                   if os.path.exists(movie_file):
                       os.remove(movie_file)
                   for a_path, _, _, _ in custom_audios:
                       if os.path.exists(a_path):
                           os.remove(a_path)
 
-                  # Authorize Backblaze B2
-                  info = InMemoryAccountInfo()
-                  b2_api = B2Api(info)
-                  b2_api.authorize_account("production", B2_KEY_ID, B2_APP_KEY)
-                  bucket = b2_api.get_bucket_by_name(B2_BUCKET)
-                  b2_api.services.upload_manager.set_thread_pool_size(2)
+                  # 4. Ultra-Fast Upload Main HD File to B2
+                  hd_size_gb = await upload_with_rclone(out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
 
-                  # 4. Upload Main HD File to B2
-                  hd_size_gb = await upload_to_b2(bucket, out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
-
-                  # 5. Convert to Compact 480p Data Saver (Dolby Audio Copy)
+                  # 5. Fast Convert to Compact 480p Data Saver (Dolby Digital Plus 192kbps)
                   await status_msg.edit(
-                      f"🎞 **Step 2/3: Converting to Compact 480p Data Saver...**\n"
+                      f"⚡ **Step 2/3: Fast-Converting to 480p Data Saver...**\n"
                       f"🎬 `{CLEAN_TITLE}`\n"
-                      f"🎧 Audio: Dolby Original Copy • 📦 Low Size Mode\n\n"
-                      f"⏳ Idi 10–15 mins pattachu, please wait..."
+                      f"🎧 Audio: Dolby EAC3 (192kbps) • 🚀 High-Speed Preset\n\n"
+                      f"⏳ Idi 3–4 mins lo complete avuthundi..."
                   )
                   out_480_name = f"{SAFE_FILE_TITLE} - 480p DataSaver.mkv"
                   out_480_mkv = f"work/{out_480_name}"
@@ -336,10 +321,11 @@ jobs:
                       "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
                       "-map_metadata", "0",
                       "-vf", "scale=-2:480",
-                      "-c:v", "libx264", "-preset", "medium", "-crf", "28",
-                      "-maxrate", "750k", "-bufsize", "1500k",
+                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "30",
+                      "-maxrate", "400k", "-bufsize", "800k",
+                      "-threads", "0",
                       "-pix_fmt", "yuv420p",
-                      "-c:a", "copy",
+                      "-c:a", "eac3", "-b:a", "192k",
                       "-c:s", "copy",
                       out_480_mkv
                   ]
@@ -347,12 +333,11 @@ jobs:
                       subprocess.run, cmd_480, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                   )
 
-                  # Free HD file space
                   if os.path.exists(out_mkv):
                       os.remove(out_mkv)
 
-                  # 6. Upload 480p Data Saver File to B2
-                  sd_size_gb = await upload_to_b2(bucket, out_480_mkv, out_480_name, "File 2/2 (480p Data Saver)", status_msg)
+                  # 6. Ultra-Fast Upload 480p Data Saver File to B2
+                  sd_size_gb = await upload_with_rclone(out_480_mkv, out_480_name, "File 2/2 (480p Data Saver)", status_msg)
 
                   if os.path.exists(out_480_mkv):
                       os.remove(out_480_mkv)
@@ -362,7 +347,7 @@ jobs:
                       f"✅ **Both Files Uploaded to B2 in {total_time}s!**\n\n"
                       f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
                       f"📱 **Data Saver:** `{out_480_name}` ({sd_size_gb} GB)\n"
-                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (Dolby Original Copy)\n"
+                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (HD: Original / 480p: Dolby 192kbps)\n"
                       f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
                       f"🪣 **Bucket:** `{B2_BUCKET}`\n\n"
                       f"🔒 Temporary B2 keys cleared."
