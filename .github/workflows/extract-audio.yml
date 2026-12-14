@@ -29,15 +29,15 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-telethon-v2
+          key: ${{ runner.os }}-pip-telethon-lt-v3
 
-      - name: Install deps
-        run: pip install -q telethon cryptg
+      - name: Install deps (Telethon + Cryptg + Libtorrent)
+        run: pip install -q telethon cryptg libtorrent
 
-      - name: Install FFmpeg & aria2
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
+      - name: Install FFmpeg
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: Turbo Download (Telegram or Magnet), Extract & Upload
+      - name: Ultra-Speed Download (Libtorrent / Telegram), Extract & Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -51,6 +51,7 @@ jobs:
         run: |
           python3 -u - <<'EOF'
           import os, json, re, time, shutil, asyncio, subprocess, urllib.parse, urllib.request
+          import libtorrent as lt
           from telethon import TelegramClient, Button
           from telethon.sessions import StringSession
           from telethon.errors import FloodWaitError, RpcCallFailError
@@ -74,10 +75,12 @@ jobs:
               "udp://open.demonii.com:1337/announce",
               "udp://exodus.desync.com:6969/announce",
               "udp://tracker.dler.org:6969/announce",
+              "udp://tracker.bittor.pw:1337/announce",
+              "udp://tracker.openbittorrent.com:6969/announce",
               "https://tracker.tamersunion.org:443/announce",
           ]
 
-          def fetch_best_trackers(limit=20):
+          def fetch_best_trackers(limit=40):
               url = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
               trackers = []
               try:
@@ -100,7 +103,7 @@ jobs:
                       unique.append(t)
                   if len(unique) >= limit:
                       break
-              return ",".join(unique), len(unique)
+              return unique
 
           def clean_title(text):
               text = re.sub(r'@\w+', '', text)
@@ -164,23 +167,15 @@ jobs:
               filled = int(round((pct / 100.0) * length))
               return "▰" * filled + "▱" * (length - filled)
 
-          def clean_unit(val):
-              return (
-                  val.replace("GiB", " GB")
-                     .replace("MiB", " MB")
-                     .replace("KiB", " KB")
-                     .replace("GB", " GB")
-                     .replace("MB", " MB")
-                     .replace("KB", " KB")
-                     .replace("  ", " ")
-                     .strip()
-              )
-
-          def fmt_eta_str(raw_eta):
-              if not raw_eta:
-                  return "Calculating..."
-              spaced = re.sub(r'([dhms])(?=\d)', r'\1 ', raw_eta)
-              return f"Inka ~{spaced} lo ayipothundi"
+          def fmt_bytes(b):
+              b = float(b or 0)
+              if b >= 1024 ** 3:
+                  return f"{b / (1024 ** 3):.2f} GB"
+              if b >= 1024 ** 2:
+                  return f"{b / (1024 ** 2):.1f} MB"
+              if b >= 1024:
+                  return f"{b / 1024:.0f} KB"
+              return f"{int(b)} B"
 
           def fmt_eta_sec(sec):
               if sec <= 0 or sec > 86400 * 7:
@@ -195,41 +190,6 @@ jobs:
               else:
                   t = f"{s}s"
               return f"Inka ~{t} lo ayipothundi"
-
-          def format_aria2_card(stats):
-              size_m = re.search(r'([\d.]+(?:[KMG]?i?B))/([\d.]+(?:[KMG]?i?B))\((\d+)%\)', stats)
-              dl_m = re.search(r'DL:([\d.]+(?:[KMG]?i?B))', stats)
-              cn_m = re.search(r'CN:(\d+)', stats)
-              sd_m = re.search(r'SD:(\d+)', stats)
-              eta_m = re.search(r'ETA:([^\s\]]+)', stats)
-
-              speed_str = f"{clean_unit(dl_m.group(1))}/s" if dl_m else "0 KB/s"
-              peers = cn_m.group(1) if cn_m else "0"
-              seeders = sd_m.group(1) if sd_m else "0"
-
-              if size_m:
-                  done_str = clean_unit(size_m.group(1))
-                  total_str = clean_unit(size_m.group(2))
-                  pct = int(size_m.group(3))
-                  bar = make_bar(pct)
-                  is_meta = total_str.endswith((" KB", "B")) and not total_str.endswith((" GB", " MB"))
-                  header = "🧲 **Fetching Magnet Metadata...**" if is_meta else "🧲 **Turbo Downloading Magnet...**"
-                  eta_text = fmt_eta_str(eta_m.group(1)) if eta_m else "Calculating..."
-                  return (
-                      f"{header}\n"
-                      f"🎬 `{RAW_TITLE}`\n\n"
-                      f"`{bar}` **{pct}%**\n"
-                      f"📦 **Size:** `{done_str} / {total_str}`\n"
-                      f"⚡ **Speed:** `{speed_str}`\n"
-                      f"👥 **Peers:** `{peers}` • **Seeders:** `{seeders}`\n"
-                      f"⏱ **Left:** `{eta_text}`"
-                  )
-              return (
-                  f"🧲 **Connecting to Magnet Swarm...**\n"
-                  f"🎬 `{RAW_TITLE}`\n\n"
-                  f"`{make_bar(0)}` **0%**\n"
-                  f"⚡ **Speed:** `{speed_str}` • 👥 **Peers:** `{peers}` • **Seeders:** `{seeders}`"
-              )
 
           async def safe_edit(msg, text, buttons=CANCEL_BTN):
               try:
@@ -246,17 +206,15 @@ jobs:
                   state["last"] = now
                   elapsed = max(0.1, now - state["start"])
                   speed_bps = done / elapsed
-                  speed_mb = speed_bps / 1048576
                   pct = (done / total * 100) if total else 0
                   bar = make_bar(pct)
                   rem_sec = (total - done) / speed_bps if (total and speed_bps > 0 and done < total) else 0
                   eta_text = "Almost done!" if (total and done >= total) else fmt_eta_sec(rem_sec)
-                  total_mb = total / 1048576 if total else 0
                   txt = (
                       f"{label}\n\n"
                       f"`{bar}` **{pct:.1f}%**\n"
-                      f"📦 **Size:** `{done/1048576:.1f} MB / {total_mb:.1f} MB`\n"
-                      f"⚡ **Speed:** `{speed_mb:.1f} MB/s`\n"
+                      f"📦 **Size:** `{fmt_bytes(done)} / {fmt_bytes(total)}`\n"
+                      f"⚡ **Speed:** `{fmt_bytes(speed_bps)}/s`\n"
                       f"⏱ **Left:** `{eta_text}`"
                   )
                   loop.create_task(safe_edit(status_msg, txt))
@@ -280,68 +238,156 @@ jobs:
                       )
                       await asyncio.sleep(15)
 
-          async def download_magnet(magnet, status_msg):
-              dl_dir = "magnet_dl"
+          async def download_magnet_libtorrent(magnet, status_msg):
+              global RAW_TITLE
+              dl_dir = os.path.abspath("magnet_dl")
               shutil.rmtree(dl_dir, ignore_errors=True)
               os.makedirs(dl_dir, exist_ok=True)
 
-              trackers_csv, tracker_count = fetch_best_trackers(limit=20)
+              extra_trackers = fetch_best_trackers(limit=40)
+
+              ses = lt.session()
+              base_settings = ses.get_settings()
+              desired = {
+                  "listen_interfaces": "0.0.0.0:6881",
+                  "enable_dht": True,
+                  "enable_lsd": True,
+                  "enable_upnp": True,
+                  "enable_natpmp": True,
+                  "enable_incoming_utp": True,
+                  "enable_outgoing_utp": True,
+                  "enable_incoming_tcp": True,
+                  "enable_outgoing_tcp": True,
+                  "allow_multiple_connections_per_ip": True,
+                  "mixed_mode_algorithm": 0,
+                  "connections_limit": 500,
+                  "active_downloads": 10,
+                  "active_seeds": 0,
+                  "active_limit": 20,
+                  "connection_speed": 100,
+                  "announce_to_all_trackers": True,
+                  "announce_to_all_tiers": True,
+                  "user_agent": "qBittorrent/4.6.5",
+                  "peer_fingerprint": "-qB4650-",
+                  "dht_bootstrap_nodes": (
+                      "router.bittorrent.com:6881,"
+                      "router.utorrent.com:6881,"
+                      "dht.transmissionbt.com:6881,"
+                      "dht.aelitis.com:6881"
+                  ),
+                  "download_rate_limit": 0,
+                  "upload_rate_limit": 5 * 1024 * 1024,
+                  "aio_threads": 8,
+                  "max_out_request_queue": 1500,
+                  "max_allowed_in_request_queue": 2000,
+                  "whole_pieces_threshold": 20,
+                  "request_timeout": 10,
+                  "peer_connect_timeout": 7,
+                  "strict_end_game_mode": True,
+                  "stop_tracker_timeout": 1,
+              }
+              ses.apply_settings({k: v for k, v in desired.items() if k in base_settings})
+
+              params = lt.parse_magnet_uri(magnet)
+              params.save_path = dl_dir
+              params.storage_mode = lt.storage_mode_t.storage_mode_sparse
+
+              merged = list(params.trackers)
+              seen = set(merged)
+              for tr in extra_trackers:
+                  if tr not in seen:
+                      merged.append(tr)
+                      seen.add(tr)
+              params.trackers = merged
+
+              handle = ses.add_torrent(params)
+              handle.force_reannounce()
+              handle.force_dht_announce()
 
               await safe_edit(
                   status_msg,
-                  f"🧲 **Turbo Magnet Mode ({tracker_count} Fast Trackers)...**\n"
+                  f"🚀 **qBittorrent Engine (uTP + TCP) Starting...**\n"
                   f"🎬 `{RAW_TITLE}`\n\n"
                   f"`{make_bar(0)}` **0%**\n"
-                  f"⏳ Connecting to peers..."
-              )
-
-              cmd = [
-                  "aria2c",
-                  f"--dir={dl_dir}",
-                  "--seed-time=0",
-                  "--bt-stop-timeout=600",
-                  "--enable-dht=true",
-                  "--enable-peer-exchange=true",
-                  "--bt-max-peers=120",
-                  "--bt-request-peer-speed-limit=50M",
-                  "--max-connection-per-server=16",
-                  "--split=16",
-                  "--min-split-size=1M",
-                  "--disk-cache=128M",
-                  "--bt-tracker-connect-timeout=15",
-                  "--bt-tracker-timeout=15",
-                  "--file-allocation=none",
-                  "--summary-interval=5",
-                  "--console-log-level=notice",
-              ]
-              if trackers_csv:
-                  cmd.append(f"--bt-tracker={trackers_csv}")
-              cmd.append(magnet)
-
-              proc = await asyncio.create_subprocess_exec(
-                  *cmd,
-                  stdout=asyncio.subprocess.PIPE,
-                  stderr=asyncio.subprocess.STDOUT,
+                  f"⏳ Connecting via DHT + PEX + {len(merged)} Trackers..."
               )
 
               last_edit = 0.0
-              progress_re = re.compile(r'\[#\w+\s+([^\]]+)\]')
+              last_active = time.time()
+              prioritized = False
 
-              while True:
-                  line_bytes = await proc.stdout.readline()
-                  if not line_bytes:
-                      break
-                  line = line_bytes.decode("utf-8", errors="ignore").strip()
-                  m = progress_re.search(line)
-                  if m:
+              try:
+                  while True:
+                      s = handle.status()
+
+                      if s.has_metadata and not prioritized:
+                          prioritized = True
+                          ti = handle.torrent_file()
+                          if ti:
+                              if ti.name():
+                                  RAW_TITLE = clean_title(os.path.splitext(ti.name())[0])
+                              files = ti.files()
+                              num_files = files.num_files()
+                              if num_files > 1:
+                                  vid_indices = [
+                                      i for i in range(num_files)
+                                      if files.file_path(i).lower().endswith(VIDEO_EXTS)
+                                  ]
+                                  if vid_indices:
+                                      best_idx = max(vid_indices, key=lambda i: files.file_size(i))
+                                      prios = [0] * num_files
+                                      prios[best_idx] = 7
+                                      handle.prioritize_files(prios)
+
+                      if s.has_metadata and (s.is_finished or s.is_seeding):
+                          break
+
+                      dl_rate = s.download_rate
+                      ul_rate = s.upload_rate
+                      if dl_rate > 0:
+                          last_active = time.time()
+
                       now = time.time()
-                      if now - last_edit >= 6:
-                          last_edit = now
-                          await safe_edit(status_msg, format_aria2_card(m.group(1)))
+                      if now - last_active > 480:
+                          raise RuntimeError(
+                              "8 mins ga 0 B/s undi — ee magnet lo prastutham active seeders leru."
+                          )
 
-              await proc.wait()
-              if proc.returncode != 0:
-                  raise RuntimeError(f"Magnet download failed (aria2c exit {proc.returncode}) — seeders lekapovachu.")
+                      if now - last_edit >= 5:
+                          last_edit = now
+                          if not s.has_metadata:
+                              await safe_edit(
+                                  status_msg,
+                                  f"🚀 **Fetching Magnet Metadata (uTP + DHT)...**\n"
+                                  f"🎬 `{RAW_TITLE}`\n\n"
+                                  f"`{make_bar(0)}` **0%**\n"
+                                  f"👥 **Peers:** `{s.num_peers}` • **Seeders:** `{s.num_seeds}`\n"
+                                  f"⏳ Searching swarm..."
+                              )
+                          else:
+                              total = s.total_wanted or 1
+                              done = s.total_wanted_done
+                              pct = min(100.0, (done / total) * 100.0)
+                              rem_sec = (total - done) / dl_rate if dl_rate > 0 else 0
+                              eta_text = fmt_eta_sec(rem_sec)
+                              await safe_edit(
+                                  status_msg,
+                                  f"🚀 **Ultra-Speed Downloading (qBit Engine)...**\n"
+                                  f"🎬 `{RAW_TITLE}`\n\n"
+                                  f"`{make_bar(pct)}` **{pct:.1f}%**\n"
+                                  f"📦 **Size:** `{fmt_bytes(done)} / {fmt_bytes(total)}`\n"
+                                  f"⚡ **Speed:** `{fmt_bytes(dl_rate)}/s` (↑ `{fmt_bytes(ul_rate)}/s`)\n"
+                                  f"👥 **Peers:** `{s.num_peers}` • **Seeders:** `{s.num_seeds}`\n"
+                                  f"⏱ **Left:** `{eta_text}`"
+                              )
+
+                      await asyncio.sleep(2)
+              finally:
+                  try:
+                      ses.remove_torrent(handle)
+                  except Exception:
+                      pass
+                  del ses
 
               candidates = []
               for root, _, files in os.walk(dl_dir):
@@ -370,7 +416,7 @@ jobs:
               )
               await client.start(bot_token=BOT_TOKEN)
 
-              mode_icon = "🧲 Turbo Magnet" if MAGNET_LINK else "⚡ Telegram"
+              mode_icon = "🚀 Ultra Magnet" if MAGNET_LINK else "⚡ Telegram"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
                   f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Initializing...",
@@ -380,7 +426,7 @@ jobs:
               movie_file = None
               try:
                   if MAGNET_LINK:
-                      movie_file = await download_magnet(MAGNET_LINK, status_msg)
+                      movie_file = await download_magnet_libtorrent(MAGNET_LINK, status_msg)
                       file_base = os.path.splitext(os.path.basename(movie_file))[0]
                       if file_base:
                           RAW_TITLE = clean_title(file_base)
