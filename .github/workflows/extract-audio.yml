@@ -13,7 +13,6 @@ on:
 jobs:
   extract-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     steps:
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -32,7 +31,7 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: Fast Download, Extract & Upload with 6-Connection Patch
+      - name: Fast Download, Extract & Upload with Progress Bar
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -42,15 +41,11 @@ jobs:
           SRC_MSG_ID: ${{ inputs.message_id }}
           MOVIE_TITLE: ${{ inputs.movie_title }}
         run: |
-          python3 -u - <<'EOF'
+          python3 - <<'EOF'
           import os, json, re, time, asyncio, subprocess
           from telethon import TelegramClient
           from telethon.tl.types import DocumentAttributeAudio
           from FastTelethonhelper import fast_download, fast_upload
-          from FastTelethonhelper.FastTelethon import ParallelTransferrer
-
-          # Lock parallel connections to 6 (High-Speed + Prevents Telegram DC RpcCallFailError)
-          ParallelTransferrer._get_connection_count = lambda self, file_size, max_count=6, full_size=100*1024*1024: 6
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -104,48 +99,10 @@ jobs:
                       found.append(full)
               return found
 
-          async def safe_download(client, msg, status_msg, folder="./"):
-              for attempt in range(1, 4):
-                  try:
-                      return await fast_download(client, msg, reply=status_msg, download_folder=folder)
-                  except Exception as e:
-                      if attempt < 3:
-                          await status_msg.edit(
-                              f"⚠️ **Telegram server busy (Attempt {attempt}/3). 15s lo malli try chestunna...**\n🎬 `{RAW_TITLE}`"
-                          )
-                          await asyncio.sleep(15)
-                      else:
-                          await status_msg.edit(
-                              f"⚠️ **Fast download failed ({type(e).__name__}), switching to Standard Download...**\n🎬 `{RAW_TITLE}`"
-                          )
-                          return await client.download_media(msg, file=folder)
-
-          async def safe_upload(client, file_path, status_msg, label):
-              for attempt in range(1, 3):
-                  try:
-                      return await fast_upload(client, file_path, reply=status_msg)
-                  except Exception as e:
-                      if attempt == 1:
-                          await status_msg.edit(
-                              f"⚠️ **Upload glitch ({label}), 10s lo retry chestunna...**"
-                          )
-                          await asyncio.sleep(10)
-                      else:
-                          await status_msg.edit(
-                              f"⚠️ **Fast upload failed ({type(e).__name__}), switching to Standard Upload ({label})...**"
-                          )
-                          return file_path
-
           async def main():
               t0 = time.time()
               os.makedirs("out_audio", exist_ok=True)
-              client = await TelegramClient(
-                  "bot_session", API_ID, API_HASH,
-                  request_retries=10,
-                  connection_retries=10,
-                  retry_delay=5
-              ).start(bot_token=BOT_TOKEN)
-
+              client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
                   f"⚡ **Workflow Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
@@ -165,8 +122,10 @@ jobs:
                       )
                       return
 
-                  await status_msg.edit(f"⬇️ **Starting High-Speed Download...**\n🎬 `{RAW_TITLE}`")
-                  movie_file = await safe_download(client, msg, status_msg, folder="./")
+                  await status_msg.edit(f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
+                  movie_file = await fast_download(
+                      client, msg, reply=status_msg, download_folder="./"
+                  )
 
                   await status_msg.edit(
                       f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`"
@@ -197,6 +156,7 @@ jobs:
                       code = (tags.get("language") or "").lower()
                       track_title = tags.get("title") or ""
 
+                      # 1. Check ISO language tag -> 2. Check track title -> 3. Match order from movie title
                       lang = LANG_MAP.get(code)
                       if not lang and track_title:
                           m = TITLE_LANG_PATTERN.search(track_title)
@@ -235,10 +195,12 @@ jobs:
                           f"📦 **Size:** {size_mb} MB"
                       )
 
-                      label = f"{idx}/{total_tracks} - {tr['lang']}"
-                      await status_msg.edit(f"⬆️ **Uploading ({label})...**")
-                      uploaded_file = await safe_upload(client, tr["path"], status_msg, label)
-
+                      await status_msg.edit(
+                          f"⬆️ **Uploading ({idx}/{total_tracks}) - {tr['lang']}...**"
+                      )
+                      uploaded_file = await fast_upload(
+                          client, tr["path"], reply=status_msg
+                      )
                       await client.send_file(
                           TARGET_CHAT_ID,
                           uploaded_file,
