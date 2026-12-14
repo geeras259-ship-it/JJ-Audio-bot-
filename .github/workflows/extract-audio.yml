@@ -37,7 +37,7 @@ jobs:
       - name: Install FFmpeg & aria2
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
 
-      - name: Download (Telegram or Magnet), Extract & Upload
+      - name: Turbo Download (Telegram or Magnet), Extract & Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -50,7 +50,7 @@ jobs:
           MAGNET_LINK: ${{ inputs.magnet_link }}
         run: |
           python3 -u - <<'EOF'
-          import os, json, re, time, shutil, asyncio, subprocess, urllib.parse
+          import os, json, re, time, shutil, asyncio, subprocess, urllib.parse, urllib.request
           from telethon import TelegramClient, Button
           from telethon.sessions import StringSession
           from telethon.errors import FloodWaitError, RpcCallFailError
@@ -66,6 +66,45 @@ jobs:
           MAGNET_LINK = os.environ.get("MAGNET_LINK", "").strip()
 
           CANCEL_BTN = [[Button.inline("🛑 Cancel Extract", b"cancel_extract")]]
+
+          FALLBACK_TRACKERS = [
+              "udp://tracker.opentrackr.org:1337/announce",
+              "udp://open.stealth.si:80/announce",
+              "udp://tracker.torrent.eu.org:451/announce",
+              "udp://tracker.bittor.pw:1337/announce",
+              "udp://public.popcorn-tracker.org:6969/announce",
+              "udp://tracker.dler.org:6969/announce",
+              "udp://exodus.desync.com:6969/announce",
+              "udp://open.demonii.com:1337/announce",
+              "udp://tracker.openbittorrent.com:6969/announce",
+              "https://tracker.tamersunion.org:443/announce",
+          ]
+
+          def fetch_live_trackers():
+              urls = [
+                  "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt",
+                  "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
+              ]
+              trackers = []
+              for url in urls:
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                      with urllib.request.urlopen(req, timeout=8) as resp:
+                          lines = resp.read().decode("utf-8", errors="ignore").splitlines()
+                          trackers = [ln.strip() for ln in lines if ln.strip() and "://" in ln]
+                          if trackers:
+                              break
+                  except Exception:
+                      continue
+              if not trackers:
+                  trackers = FALLBACK_TRACKERS
+              seen = set()
+              unique = []
+              for t in trackers:
+                  if t not in seen:
+                      seen.add(t)
+                      unique.append(t)
+              return ",".join(unique), len(unique)
 
           def clean_title(text):
               text = re.sub(r'@\w+', '', text)
@@ -124,6 +163,76 @@ jobs:
                       found.append(full)
               return found
 
+          def make_bar(pct, length=12):
+              pct = max(0.0, min(100.0, float(pct)))
+              filled = int(round((pct / 100.0) * length))
+              return "▰" * filled + "▱" * (length - filled)
+
+          def clean_unit(val):
+              return (
+                  val.replace("GiB", " GB")
+                     .replace("MiB", " MB")
+                     .replace("KiB", " KB")
+                     .replace("GB", " GB")
+                     .replace("MB", " MB")
+                     .replace("KB", " KB")
+                     .replace("  ", " ")
+                     .strip()
+              )
+
+          def fmt_eta_str(raw_eta):
+              if not raw_eta:
+                  return "Calculating..."
+              spaced = re.sub(r'([dhms])(?=\d)', r'\1 ', raw_eta)
+              return f"Inka ~{spaced} lo ayipothundi"
+
+          def fmt_eta_sec(sec):
+              if sec <= 0 or sec > 86400 * 7:
+                  return "Calculating..."
+              sec = int(sec)
+              h, rem = divmod(sec, 3600)
+              m, s = divmod(rem, 60)
+              if h:
+                  t = f"{h}h {m}m"
+              elif m:
+                  t = f"{m}m {s}s"
+              else:
+                  t = f"{s}s"
+              return f"Inka ~{t} lo ayipothundi"
+
+          def format_aria2_card(stats):
+              size_m = re.search(r'([\d.]+(?:[KMG]?i?B))/([\d.]+(?:[KMG]?i?B))\((\d+)%\)', stats)
+              dl_m = re.search(r'DL:([\d.]+(?:[KMG]?i?B))', stats)
+              cn_m = re.search(r'CN:(\d+)', stats)
+              sd_m = re.search(r'SD:(\d+)', stats)
+              eta_m = re.search(r'ETA:([^\s\]]+)', stats)
+
+              speed_str = f"{clean_unit(dl_m.group(1))}/s" if dl_m else "0 KB/s"
+              peers = cn_m.group(1) if cn_m else "0"
+              seeders = sd_m.group(1) if sd_m else "0"
+
+              if size_m:
+                  done_str = clean_unit(size_m.group(1))
+                  total_str = clean_unit(size_m.group(2))
+                  pct = int(size_m.group(3))
+                  bar = make_bar(pct)
+                  eta_text = fmt_eta_str(eta_m.group(1)) if eta_m else "Calculating..."
+                  return (
+                      f"🧲 **Turbo Downloading Magnet...**\n"
+                      f"🎬 `{RAW_TITLE}`\n\n"
+                      f"`{bar}` **{pct}%**\n"
+                      f"📦 **Size:** `{done_str} / {total_str}`\n"
+                      f"⚡ **Speed:** `{speed_str}`\n"
+                      f"👥 **Peers:** `{peers}` • **Seeders:** `{seeders}`\n"
+                      f"⏱ **Left:** `{eta_text}`"
+                  )
+              return (
+                  f"🧲 **Connecting to Magnet Swarm...**\n"
+                  f"🎬 `{RAW_TITLE}`\n\n"
+                  f"`{make_bar(0)}` **0%**\n"
+                  f"⚡ **Speed:** `{speed_str}` • 👥 **Peers:** `{peers}` • **Seeders:** `{seeders}`"
+              )
+
           async def safe_edit(msg, text, buttons=CANCEL_BTN):
               try:
                   await msg.edit(text, buttons=buttons)
@@ -138,15 +247,19 @@ jobs:
                       return
                   state["last"] = now
                   elapsed = max(0.1, now - state["start"])
-                  speed_mb = (done / 1048576) / elapsed
+                  speed_bps = done / elapsed
+                  speed_mb = speed_bps / 1048576
                   pct = (done / total * 100) if total else 0
-                  filled = int(min(10, pct // 10))
-                  bar = "█" * filled + "░" * (10 - filled)
+                  bar = make_bar(pct)
+                  rem_sec = (total - done) / speed_bps if (total and speed_bps > 0 and done < total) else 0
+                  eta_text = "Almost done!" if (total and done >= total) else fmt_eta_sec(rem_sec)
                   total_mb = total / 1048576 if total else 0
                   txt = (
-                      f"{label}\n"
+                      f"{label}\n\n"
                       f"`{bar}` **{pct:.1f}%**\n"
-                      f"📦 `{done/1048576:.1f} / {total_mb:.1f} MB` • ⚡ `{speed_mb:.1f} MB/s`"
+                      f"📦 **Size:** `{done/1048576:.1f} MB / {total_mb:.1f} MB`\n"
+                      f"⚡ **Speed:** `{speed_mb:.1f} MB/s`\n"
+                      f"⏱ **Left:** `{eta_text}`"
                   )
                   loop.create_task(safe_edit(status_msg, txt))
               return cb
@@ -174,9 +287,14 @@ jobs:
               shutil.rmtree(dl_dir, ignore_errors=True)
               os.makedirs(dl_dir, exist_ok=True)
 
+              trackers_csv, tracker_count = fetch_live_trackers()
+
               await safe_edit(
                   status_msg,
-                  f"🧲 **Magnet Metadata Fetching...**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to peers..."
+                  f"🧲 **Turbo Magnet Mode ({tracker_count} Live Trackers)...**\n"
+                  f"🎬 `{RAW_TITLE}`\n\n"
+                  f"`{make_bar(0)}` **0%**\n"
+                  f"⏳ Connecting to maximum peers..."
               )
 
               cmd = [
@@ -185,15 +303,29 @@ jobs:
                   "--seed-time=0",
                   "--bt-stop-timeout=300",
                   "--enable-dht=true",
+                  "--enable-dht6=true",
                   "--enable-peer-exchange=true",
+                  "--bt-enable-lpd=true",
+                  "--bt-max-peers=0",
+                  "--bt-request-peer-speed-limit=0",
+                  "--max-overall-download-limit=0",
+                  "--max-download-limit=0",
                   "--max-connection-per-server=16",
+                  "--max-concurrent-downloads=16",
                   "--split=16",
                   "--min-split-size=1M",
+                  "--disk-cache=256M",
+                  "--bt-max-open-files=200",
+                  "--bt-tracker-connect-timeout=10",
+                  "--bt-tracker-timeout=10",
+                  "--check-certificate=false",
                   "--file-allocation=none",
                   "--summary-interval=5",
                   "--console-log-level=notice",
-                  magnet,
               ]
+              if trackers_csv:
+                  cmd.append(f"--bt-tracker={trackers_csv}")
+              cmd.append(magnet)
 
               proc = await asyncio.create_subprocess_exec(
                   *cmd,
@@ -214,11 +346,7 @@ jobs:
                       now = time.time()
                       if now - last_edit >= 6:
                           last_edit = now
-                          stats = m.group(1)
-                          await safe_edit(
-                              status_msg,
-                              f"🧲 **Downloading Magnet...**\n🎬 `{RAW_TITLE}`\n\n📊 `{stats}`"
-                          )
+                          await safe_edit(status_msg, format_aria2_card(m.group(1)))
 
               await proc.wait()
               if proc.returncode != 0:
@@ -251,7 +379,7 @@ jobs:
               )
               await client.start(bot_token=BOT_TOKEN)
 
-              mode_icon = "🧲 Magnet" if MAGNET_LINK else "⚡ Telegram"
+              mode_icon = "🧲 Turbo Magnet" if MAGNET_LINK else "⚡ Telegram"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
                   f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Initializing...",
