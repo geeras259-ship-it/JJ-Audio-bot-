@@ -27,6 +27,35 @@ let accountsSha = null;
 
 const AUDIO_EXT_REGEX = /\.(mp3|m4a|aac|ac3|eac3|dts|opus|flac|wav|mka|ogg)$/i;
 
+const EXTRACT_FILTERS = {
+  all: "All Tracks",
+  dolby: "Only Dolby 5.1",
+  telugu: "Only Telugu",
+  tel_dolby: "Only Telugu (Dolby)",
+  south_hin: "Tel + Tam + Hin",
+  south_hin_dolby: "Tel + Tam + Hin (Dolby)",
+};
+
+function buildExtractPromptUI(selected = "all") {
+  const mk = (key, label) => ({
+    text: `${selected === key ? "✅ " : ""}${label}`,
+    callback_data: `set_ext_f_${key}`,
+  });
+
+  return {
+    text:
+      `🎧 <b>Audio Extract Mode ON!</b>\n` +
+      `🎛 <b>Active Filter:</b> <code>${EXTRACT_FILTERS[selected] || "All Tracks"}</code>\n\n` +
+      `Kindha filter select chesi, <b>Movie File</b> / <b>Magnet Link</b> / <b>Direct Link</b> pampu:`,
+    buttons: [
+      [mk("all", "All Tracks"), mk("dolby", "🔊 Only Dolby 5.1")],
+      [mk("telugu", "🇮🇳 Only Telugu"), mk("tel_dolby", "🔊 Telugu (Dolby)")],
+      [mk("south_hin", "🇮🇳 Tel+Tam+Hin"), mk("south_hin_dolby", "🔊 Tel+Tam+Hin (5.1)")],
+      [{ text: "⬅️ Back", callback_data: "cancel" }],
+    ],
+  };
+}
+
 function esc(str = "") {
   return String(str)
     .replace(/&/g, "&amp;")
@@ -502,9 +531,6 @@ const MAIN_MENU_BTN = [
   ],
 ];
 
-const EXTRACT_PROMPT_TEXT =
-  "🎧 <b>Audio Extract Mode ON!</b>\nIppudu <b>Movie File</b> forward chey leda <b>Magnet Link</b> (<code>magnet:?...</code>) leda <b>Direct Download Link</b> (<code>https://...</code>) pampu.";
-
 const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "cancel_extract" }]];
 
 const ADD_B2_STEP1_TEXT =
@@ -599,6 +625,15 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       await answerCallback(cb.id);
+
+      // --- Select Audio Filter in Extract Mode ---
+      if (data.startsWith("set_ext_f_")) {
+        const filterKey = data.replace("set_ext_f_", "");
+        const validKey = EXTRACT_FILTERS[filterKey] ? filterKey : "all";
+        userState.set(chatId, { mode: "extract", filter: validKey, promptMsgId: msgId });
+        const ui = buildExtractPromptUI(validKey);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
 
       // --- Cancel Extract Workflow Only ---
       if (data === "cancel_extract") {
@@ -811,13 +846,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (data === "mode_extract") {
-        userState.set(chatId, { mode: "extract", promptMsgId: msgId });
-        return editMsg(
-          chatId,
-          msgId,
-          EXTRACT_PROMPT_TEXT,
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
+        userState.set(chatId, { mode: "extract", filter: "dolby", promptMsgId: msgId });
+        const ui = buildExtractPromptUI("dolby");
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
       }
 
       if (data === "mode_b2") {
@@ -895,12 +926,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     }
 
     if (text === "/extract") {
-      const sent = await sendMsg(
-        chatId,
-        EXTRACT_PROMPT_TEXT,
-        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-      );
-      userState.set(chatId, { mode: "extract", promptMsgId: sent?.result?.message_id });
+      const ui = buildExtractPromptUI("dolby");
+      const sent = await sendMsg(chatId, ui.text, ui.buttons);
+      userState.set(chatId, { mode: "extract", filter: "dolby", promptMsgId: sent?.result?.message_id });
       return;
     }
 
@@ -1063,10 +1091,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (state.mode === "extract") {
+        const filterKey = state.filter || "all";
         await updateOrSend(
           chatId,
           state,
-          `⏳ <b>Audio Extraction started...</b>\n🎬 ${esc(movieTitle)}`,
+          `⏳ <b>Audio Extraction started...</b>\n🎬 ${esc(movieTitle)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code>`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
@@ -1075,6 +1104,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           movie_title: movieTitle,
           magnet_link: "",
           direct_url: "",
+          audio_filter: filterKey,
         });
         if (!gh.ok) {
           await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
@@ -1133,10 +1163,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     const magnetInfo = extractMagnetInfo(rawBody);
     if (magnetInfo) {
       if (state?.mode === "extract") {
+        const filterKey = state.filter || "all";
         await updateOrSend(
           chatId,
           state,
-          `🚀 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}`,
+          `🚀 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code>`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
@@ -1145,6 +1176,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           movie_title: magnetInfo.title,
           magnet_link: magnetInfo.magnetLink,
           direct_url: "",
+          audio_filter: filterKey,
         });
         if (!gh.ok) {
           await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
@@ -1166,10 +1198,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     const directInfo = extractDirectUrlInfo(rawBody);
     if (directInfo) {
       if (state?.mode === "extract") {
+        const filterKey = state.filter || "all";
         await updateOrSend(
           chatId,
           state,
-          `⚡ <b>16x Direct Link Audio Extraction started...</b>\n🎬 ${esc(directInfo.title)}`,
+          `⚡ <b>16x Direct Link Audio Extraction started...</b>\n🎬 ${esc(directInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code>`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
@@ -1178,6 +1211,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           movie_title: directInfo.title,
           magnet_link: "",
           direct_url: directInfo.directUrl,
+          audio_filter: filterKey,
         });
         if (!gh.ok) {
           await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
