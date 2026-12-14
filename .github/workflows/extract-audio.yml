@@ -14,11 +14,14 @@ on:
       magnet_link:
         required: false
         default: ""
+      direct_url:
+        required: false
+        default: ""
 
 jobs:
   extract-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -34,10 +37,10 @@ jobs:
       - name: Install deps (Telethon + Cryptg + Libtorrent)
         run: pip install -q telethon cryptg libtorrent
 
-      - name: Install FFmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install FFmpeg & aria2
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
 
-      - name: Ultra-Speed Download (Libtorrent / Telegram), Extract & Upload
+      - name: Ultra-Speed Download (Direct URL / Libtorrent / Telegram), Extract & Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -48,9 +51,10 @@ jobs:
           SRC_MSG_ID: ${{ inputs.message_id }}
           MOVIE_TITLE: ${{ inputs.movie_title }}
           MAGNET_LINK: ${{ inputs.magnet_link }}
+          DIRECT_URL: ${{ inputs.direct_url }}
         run: |
           python3 -u - <<'EOF'
-          import os, json, re, time, shutil, asyncio, subprocess, urllib.parse, urllib.request
+          import os, json, re, time, random, shutil, asyncio, subprocess, urllib.parse, urllib.request
           import libtorrent as lt
           from telethon import TelegramClient, Button
           from telethon.sessions import StringSession
@@ -65,6 +69,7 @@ jobs:
           SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
           SRC_MSG_ID = int(os.environ.get("SRC_MSG_ID") or 0)
           MAGNET_LINK = os.environ.get("MAGNET_LINK", "").strip()
+          DIRECT_URL = os.environ.get("DIRECT_URL", "").strip()
 
           CANCEL_BTN = [[Button.inline("🛑 Cancel Extract", b"cancel_extract")]]
 
@@ -124,10 +129,25 @@ jobs:
                   pass
               return "Magnet Movie"
 
+          def title_from_url(url):
+              try:
+                  path = urllib.parse.urlparse(url).path
+                  base = os.path.splitext(os.path.basename(urllib.parse.unquote(path)))[0]
+                  if base and base.lower() not in ("download", "file", "video", "stream", "index"):
+                      return clean_title(base)
+              except Exception:
+                  pass
+              return "Direct Link Movie"
+
           INPUT_TITLE = os.environ.get("MOVIE_TITLE", "").strip()
-          RAW_TITLE = clean_title(INPUT_TITLE) if INPUT_TITLE else (
-              title_from_magnet(MAGNET_LINK) if MAGNET_LINK else "Movie Audio"
-          )
+          if INPUT_TITLE:
+              RAW_TITLE = clean_title(INPUT_TITLE)
+          elif DIRECT_URL:
+              RAW_TITLE = title_from_url(DIRECT_URL)
+          elif MAGNET_LINK:
+              RAW_TITLE = title_from_magnet(MAGNET_LINK)
+          else:
+              RAW_TITLE = "Movie Audio"
 
           LANG_MAP = {
               "tel": "Telugu", "te": "Telugu",
@@ -177,6 +197,24 @@ jobs:
                   return f"{b / 1024:.0f} KB"
               return f"{int(b)} B"
 
+          def clean_unit(val):
+              return (
+                  val.replace("GiB", " GB")
+                     .replace("MiB", " MB")
+                     .replace("KiB", " KB")
+                     .replace("GB", " GB")
+                     .replace("MB", " MB")
+                     .replace("KB", " KB")
+                     .replace("  ", " ")
+                     .strip()
+              )
+
+          def fmt_eta_str(raw_eta):
+              if not raw_eta:
+                  return "Calculating..."
+              spaced = re.sub(r'([dhms])(?=\d)', r'\1 ', raw_eta)
+              return f"Inka ~{spaced} lo ayipothundi"
+
           def fmt_eta_sec(sec):
               if sec <= 0 or sec > 86400 * 7:
                   return "Calculating..."
@@ -190,6 +228,36 @@ jobs:
               else:
                   t = f"{s}s"
               return f"Inka ~{t} lo ayipothundi"
+
+          def format_aria2_http_card(stats):
+              size_m = re.search(r'([\d.]+(?:[KMG]?i?B))/([\d.]+(?:[KMG]?i?B))\((\d+)%\)', stats)
+              dl_m = re.search(r'DL:([\d.]+(?:[KMG]?i?B))', stats)
+              cn_m = re.search(r'CN:(\d+)', stats)
+              eta_m = re.search(r'ETA:([^\s\]]+)', stats)
+
+              speed_str = f"{clean_unit(dl_m.group(1))}/s" if dl_m else "0 KB/s"
+              conns = cn_m.group(1) if cn_m else "16"
+
+              if size_m:
+                  done_str = clean_unit(size_m.group(1))
+                  total_str = clean_unit(size_m.group(2))
+                  pct = int(size_m.group(3))
+                  bar = make_bar(pct)
+                  eta_text = fmt_eta_str(eta_m.group(1)) if eta_m else "Calculating..."
+                  return (
+                      f"⚡ **16x Turbo Direct Downloading...**\n"
+                      f"🎬 `{RAW_TITLE}`\n\n"
+                      f"`{bar}` **{pct}%**\n"
+                      f"📦 **Size:** `{done_str} / {total_str}`\n"
+                      f"⚡ **Speed:** `{speed_str}` ({conns}x streams)\n"
+                      f"⏱ **Left:** `{eta_text}`"
+                  )
+              return (
+                  f"⚡ **Connecting 16x Direct Streams...**\n"
+                  f"🎬 `{RAW_TITLE}`\n\n"
+                  f"`{make_bar(0)}` **0%**\n"
+                  f"⚡ **Speed:** `{speed_str}`"
+              )
 
           async def safe_edit(msg, text, buttons=CANCEL_BTN):
               try:
@@ -238,6 +306,81 @@ jobs:
                       )
                       await asyncio.sleep(15)
 
+          async def download_direct_url(url, status_msg):
+              dl_dir = os.path.abspath("direct_dl")
+              shutil.rmtree(dl_dir, ignore_errors=True)
+              os.makedirs(dl_dir, exist_ok=True)
+
+              await safe_edit(
+                  status_msg,
+                  f"⚡ **Starting 16x Direct Link Download...**\n"
+                  f"🎬 `{RAW_TITLE}`\n\n"
+                  f"`{make_bar(0)}` **0%**\n"
+                  f"⏳ Opening 16 parallel connections..."
+              )
+
+              cmd = [
+                  "aria2c",
+                  f"--dir={dl_dir}",
+                  "--max-connection-per-server=16",
+                  "--split=16",
+                  "--min-split-size=1M",
+                  "--disk-cache=128M",
+                  "--file-allocation=none",
+                  "--continue=true",
+                  "--max-tries=5",
+                  "--retry-wait=3",
+                  "--connect-timeout=15",
+                  "--timeout=30",
+                  "--check-certificate=false",
+                  "--content-disposition-default-utf8=true",
+                  "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                  "--summary-interval=4",
+                  "--console-log-level=notice",
+                  url,
+              ]
+
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd,
+                  stdout=asyncio.subprocess.PIPE,
+                  stderr=asyncio.subprocess.STDOUT,
+              )
+
+              last_edit = 0.0
+              progress_re = re.compile(r'\[#\w+\s+([^\]]+)\]')
+              tail_logs = []
+
+              while True:
+                  line_bytes = await proc.stdout.readline()
+                  if not line_bytes:
+                      break
+                  line = line_bytes.decode("utf-8", errors="ignore").strip()
+                  if line:
+                      tail_logs.append(line)
+                      if len(tail_logs) > 8:
+                          tail_logs.pop(0)
+                  m = progress_re.search(line)
+                  if m:
+                      now = time.time()
+                      if now - last_edit >= 5:
+                          last_edit = now
+                          await safe_edit(status_msg, format_aria2_http_card(m.group(1)))
+
+              await proc.wait()
+              if proc.returncode != 0:
+                  err_hint = tail_logs[-1] if tail_logs else f"exit {proc.returncode}"
+                  raise RuntimeError(f"Direct link download failed ({err_hint}) — link expired/blocked avvochu.")
+
+              files = [
+                  os.path.join(dl_dir, fn)
+                  for fn in os.listdir(dl_dir)
+                  if os.path.isfile(os.path.join(dl_dir, fn)) and not fn.endswith(".aria2")
+              ]
+              if not files:
+                  raise RuntimeError("Direct link nunchi file emi save avvaledu.")
+
+              return max(files, key=os.path.getsize)
+
           async def download_magnet_libtorrent(magnet, status_msg):
               global RAW_TITLE
               dl_dir = os.path.abspath("magnet_dl")
@@ -245,11 +388,12 @@ jobs:
               os.makedirs(dl_dir, exist_ok=True)
 
               extra_trackers = fetch_best_trackers(limit=40)
+              rand_port = random.randint(49152, 65000)
 
               ses = lt.session()
               base_settings = ses.get_settings()
               desired = {
-                  "listen_interfaces": "0.0.0.0:6881",
+                  "listen_interfaces": f"0.0.0.0:{rand_port}",
                   "enable_dht": True,
                   "enable_lsd": True,
                   "enable_upnp": True,
@@ -306,13 +450,14 @@ jobs:
 
               await safe_edit(
                   status_msg,
-                  f"🚀 **qBittorrent Engine (uTP + TCP) Starting...**\n"
+                  f"🚀 **qBittorrent Engine (Port {rand_port}) Starting...**\n"
                   f"🎬 `{RAW_TITLE}`\n\n"
                   f"`{make_bar(0)}` **0%**\n"
-                  f"⏳ Connecting via DHT + PEX + {len(merged)} Trackers..."
+                  f"⏳ Connecting via uTP + DHT + {len(merged)} Trackers..."
               )
 
               last_edit = 0.0
+              last_announce = time.time()
               last_active = time.time()
               prioritized = False
 
@@ -348,9 +493,14 @@ jobs:
                           last_active = time.time()
 
                       now = time.time()
+                      if now - last_announce >= 60:
+                          last_announce = now
+                          handle.force_reannounce()
+                          handle.force_dht_announce()
+
                       if now - last_active > 480:
                           raise RuntimeError(
-                              "8 mins ga 0 B/s undi — ee magnet lo prastutham active seeders leru."
+                              "8 mins ga 0 B/s undi — ee magnet lo active seeders leru. Direct Link (Debrid/Seedr) try chey!"
                           )
 
                       if now - last_edit >= 5:
@@ -372,7 +522,7 @@ jobs:
                               eta_text = fmt_eta_sec(rem_sec)
                               await safe_edit(
                                   status_msg,
-                                  f"🚀 **Ultra-Speed Downloading (qBit Engine)...**\n"
+                                  f"🚀 **Downloading Magnet (qBit Engine)...**\n"
                                   f"🎬 `{RAW_TITLE}`\n\n"
                                   f"`{make_bar(pct)}` **{pct:.1f}%**\n"
                                   f"📦 **Size:** `{fmt_bytes(done)} / {fmt_bytes(total)}`\n"
@@ -416,7 +566,13 @@ jobs:
               )
               await client.start(bot_token=BOT_TOKEN)
 
-              mode_icon = "🚀 Ultra Magnet" if MAGNET_LINK else "⚡ Telegram"
+              if DIRECT_URL:
+                  mode_icon = "⚡ 16x Direct Link"
+              elif MAGNET_LINK:
+                  mode_icon = "🚀 Ultra Magnet"
+              else:
+                  mode_icon = "⚡ Telegram"
+
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
                   f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Initializing...",
@@ -425,7 +581,12 @@ jobs:
 
               movie_file = None
               try:
-                  if MAGNET_LINK:
+                  if DIRECT_URL:
+                      movie_file = await download_direct_url(DIRECT_URL, status_msg)
+                      file_base = os.path.splitext(os.path.basename(movie_file))[0]
+                      if file_base and file_base.lower() not in ("download", "file", "video", "stream", "index"):
+                          RAW_TITLE = clean_title(file_base)
+                  elif MAGNET_LINK:
                       movie_file = await download_magnet_libtorrent(MAGNET_LINK, status_msg)
                       file_base = os.path.splitext(os.path.basename(movie_file))[0]
                       if file_base:
@@ -515,6 +676,7 @@ jobs:
                   if os.path.exists(movie_file):
                       os.remove(movie_file)
                   shutil.rmtree("magnet_dl", ignore_errors=True)
+                  shutil.rmtree("direct_dl", ignore_errors=True)
 
                   total_tracks = len(tracks_info)
                   for n, tr in enumerate(tracks_info, start=1):
@@ -555,6 +717,7 @@ jobs:
                   raise
               finally:
                   shutil.rmtree("magnet_dl", ignore_errors=True)
+                  shutil.rmtree("direct_dl", ignore_errors=True)
                   await client.disconnect()
 
           asyncio.run(main())
