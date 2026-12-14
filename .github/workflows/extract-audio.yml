@@ -6,14 +6,19 @@ on:
       chat_id:
         required: true
       message_id:
-        required: true
+        required: false
+        default: ""
       movie_title:
-        required: true
+        required: false
+        default: ""
+      magnet_link:
+        required: false
+        default: ""
 
 jobs:
   extract-and-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -29,10 +34,10 @@ jobs:
       - name: Install deps
         run: pip install -q telethon cryptg
 
-      - name: Install FFmpeg
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install FFmpeg & aria2
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
 
-      - name: High-Speed 4-Worker Download, Extract & Upload
+      - name: Download (Telegram or Magnet), Extract & Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -42,19 +47,14 @@ jobs:
           SRC_CHAT_ID: ${{ inputs.chat_id }}
           SRC_MSG_ID: ${{ inputs.message_id }}
           MOVIE_TITLE: ${{ inputs.movie_title }}
+          MAGNET_LINK: ${{ inputs.magnet_link }}
         run: |
           python3 -u - <<'EOF'
-          import os, json, re, time, asyncio, subprocess
+          import os, json, re, time, shutil, asyncio, subprocess, urllib.parse
           from telethon import TelegramClient
           from telethon.sessions import StringSession
           from telethon.errors import FloodWaitError, RpcCallFailError
-          from telethon.network import ConnectionTcpFull
-          from telethon.network.mtprotosender import MTProtoSender
-          from telethon.tl.alltlobjects import LAYER
-          from telethon.tl.functions import InvokeWithLayerRequest, InitConnectionRequest
-          from telethon.tl.functions.help import GetConfigRequest
-          from telethon.tl.functions.upload import GetFileRequest
-          from telethon.tl.types import DocumentAttributeAudio, InputDocumentFileLocation
+          from telethon.tl.types import DocumentAttributeAudio
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -62,7 +62,8 @@ jobs:
           SESSION = os.environ.get("TG_SESSION", "").strip()
           TARGET_CHAT_ID = int(os.environ["TARGET_CHAT_ID"])
           SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
-          SRC_MSG_ID = int(os.environ["SRC_MSG_ID"])
+          SRC_MSG_ID = int(os.environ.get("SRC_MSG_ID") or 0)
+          MAGNET_LINK = os.environ.get("MAGNET_LINK", "").strip()
 
           def clean_title(text):
               text = re.sub(r'@\w+', '', text)
@@ -73,7 +74,20 @@ jobs:
               text = re.sub(r'\s{2,}', ' ', text).strip()
               return text or "Movie Audio"
 
-          RAW_TITLE = clean_title(os.environ["MOVIE_TITLE"])
+          def title_from_magnet(magnet):
+              try:
+                  qs = urllib.parse.parse_qs(urllib.parse.urlparse(magnet).query)
+                  dn = qs.get("dn", [""])[0]
+                  if dn:
+                      return clean_title(urllib.parse.unquote_plus(dn))
+              except Exception:
+                  pass
+              return "Magnet Movie"
+
+          INPUT_TITLE = os.environ.get("MOVIE_TITLE", "").strip()
+          RAW_TITLE = clean_title(INPUT_TITLE) if INPUT_TITLE else (
+              title_from_magnet(MAGNET_LINK) if MAGNET_LINK else "Movie Audio"
+          )
 
           LANG_MAP = {
               "tel": "Telugu", "te": "Telugu",
@@ -98,6 +112,7 @@ jobs:
               "kan": "Kannada", "kannada": "Kannada",
               "eng": "English", "english": "English",
           }
+          VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".webm")
 
           def extract_langs_from_title(text):
               found = []
@@ -143,7 +158,7 @@ jobs:
                           raise
                       await safe_edit(status_msg, f"⏳ Flood wait {e.seconds}s... auto retry avuthundi.")
                       await asyncio.sleep(e.seconds + 5)
-                  except (RpcCallFailError, ValueError, ConnectionError) as e:
+                  except (RpcCallFailError, ValueError, ConnectionError):
                       if attempt == tries - 1:
                           raise
                       await safe_edit(
@@ -152,164 +167,75 @@ jobs:
                       )
                       await asyncio.sleep(15)
 
-          async def open_extra_sender(client, dc, auth_key):
-              sender = MTProtoSender(auth_key, loggers=client._log, retries=5, delay=2)
-              conn = ConnectionTcpFull(dc.ip_address, dc.port, dc.id, loggers=client._log)
-              await sender.connect(conn)
-              init_req = InvokeWithLayerRequest(
-                  LAYER,
-                  InitConnectionRequest(
-                      api_id=API_ID,
-                      device_model="GitHubRunner",
-                      system_version="Ubuntu",
-                      app_version="1.0",
-                      system_lang_code="en",
-                      lang_pack="",
-                      lang_code="en",
-                      query=GetConfigRequest(),
-                  ),
-              )
-              await sender.send(init_req)
-              return sender
+          async def download_magnet(magnet, status_msg):
+              dl_dir = "magnet_dl"
+              shutil.rmtree(dl_dir, ignore_errors=True)
+              os.makedirs(dl_dir, exist_ok=True)
 
-          async def parallel_download(client, msg, out_path, status_msg, loop, workers=4):
-              doc = msg.document
-              if not doc or not doc.size or doc.size < 20 * 1024 * 1024:
-                  return await client.download_media(
-                      msg,
-                      file=out_path,
-                      progress_callback=make_progress(status_msg, f"⬇️ **Downloading**\n🎬 `{RAW_TITLE}`", loop),
-                  )
-
-              dc_id = doc.dc_id
-              total_size = doc.size
-              dc = await client._get_dc(dc_id)
-              location = InputDocumentFileLocation(
-                  id=doc.id,
-                  access_hash=doc.access_hash,
-                  file_reference=doc.file_reference,
-                  thumb_size="",
-              )
-
-              senders = []
-              try:
-                  # 1. Establish base auth_key (only ONE ExportAuthorizationRequest if foreign DC)
-                  if dc_id == client.session.dc_id:
-                      auth_key = client.session.auth_key
-                      senders.append(await open_extra_sender(client, dc, auth_key))
-                  else:
-                      s0 = await client._create_exported_sender(dc_id)
-                      senders.append(s0)
-                      auth_key = s0.auth_key
-
-                  # 2. Open remaining workers gently (0.4s stagger to avoid DC spam)
-                  for _ in range(workers - 1):
-                      await asyncio.sleep(0.4)
-                      try:
-                          senders.append(await open_extra_sender(client, dc, auth_key))
-                      except Exception as e:
-                          print(f"Extra worker skipped: {e}", flush=True)
-
-                  print(f"Parallel download started with {len(senders)} worker(s) on DC {dc_id}", flush=True)
-
-                  part_size = 512 * 1024  # 512 KB chunks
-                  queue = asyncio.Queue()
-                  for offset in range(0, total_size, part_size):
-                      queue.put_nowait(offset)
-
-                  done_bytes = 0
-                  t_start = time.time()
-                  last_edit = 0.0
-                  label = f"⬇️ **High-Speed Download ({len(senders)}x)**\n🎬 `{RAW_TITLE}`"
-
-                  with open(out_path, "wb") as f:
-                      async def worker(sender):
-                          nonlocal done_bytes, last_edit
-                          while not queue.empty():
-                              try:
-                                  offset = queue.get_nowait()
-                              except asyncio.QueueEmpty:
-                                  break
-
-                              chunk_bytes = None
-                              for attempt in range(4):
-                                  try:
-                                      res = await sender.send(
-                                          GetFileRequest(location=location, offset=offset, limit=part_size)
-                                      )
-                                      if not hasattr(res, "bytes"):
-                                          raise RuntimeError("CDN redirect unsupported in parallel mode")
-                                      chunk_bytes = res.bytes
-                                      break
-                                  except FloodWaitError as fw:
-                                      if fw.seconds > 60:
-                                          raise
-                                      await asyncio.sleep(fw.seconds + 2)
-                                  except Exception:
-                                      if attempt == 3:
-                                          raise
-                                      await asyncio.sleep(2 * (attempt + 1))
-
-                              f.seek(offset)
-                              f.write(chunk_bytes)
-                              done_bytes += len(chunk_bytes)
-
-                              now = time.time()
-                              if now - last_edit >= 5 or done_bytes >= total_size:
-                                  last_edit = now
-                                  elapsed = max(0.1, now - t_start)
-                                  speed_mb = (done_bytes / 1048576) / elapsed
-                                  pct = min(100.0, (done_bytes / total_size) * 100)
-                                  filled = int(min(10, pct // 10))
-                                  bar = "█" * filled + "░" * (10 - filled)
-                                  txt = (
-                                      f"{label}\n"
-                                      f"`{bar}` **{pct:.1f}%**\n"
-                                      f"📦 `{done_bytes/1048576:.1f} / {total_size/1048576:.1f} MB` • ⚡ `{speed_mb:.1f} MB/s`"
-                                  )
-                                  loop.create_task(safe_edit(status_msg, txt))
-
-                      await asyncio.gather(*(worker(s) for s in senders))
-
-                  if os.path.getsize(out_path) < total_size:
-                      raise RuntimeError("Incomplete file size after parallel download")
-
-                  return out_path
-              finally:
-                  for s in senders:
-                      try:
-                          await s.disconnect()
-                      except Exception:
-                          pass
-
-          async def smart_download(client, msg, out_path, status_msg, loop):
-              try:
-                  return await parallel_download(client, msg, out_path, status_msg, loop, workers=4)
-              except FloodWaitError as e:
-                  if e.seconds > 1800:
-                      raise
-                  await safe_edit(status_msg, f"⏳ Flood wait {e.seconds}s... wait chesi Standard Download lo resume chestha.")
-                  await asyncio.sleep(e.seconds + 5)
-              except Exception as e:
-                  print(f"Parallel download fallback ({type(e).__name__}: {e})", flush=True)
-                  await safe_edit(
-                      status_msg,
-                      f"⚠️ **Parallel glitch ({type(e).__name__}), switching to Standard Download...**\n🎬 `{RAW_TITLE}`"
-                  )
-
-              if os.path.exists(out_path):
-                  os.remove(out_path)
-
-              return await with_retry(
-                  lambda: client.download_media(
-                      msg,
-                      file=out_path,
-                      progress_callback=make_progress(status_msg, f"⬇️ **Standard Download**\n🎬 `{RAW_TITLE}`", loop),
-                  ),
+              await safe_edit(
                   status_msg,
+                  f"🧲 **Magnet Metadata Fetching...**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to peers..."
               )
+
+              cmd = [
+                  "aria2c",
+                  f"--dir={dl_dir}",
+                  "--seed-time=0",
+                  "--bt-stop-timeout=300",
+                  "--enable-dht=true",
+                  "--enable-peer-exchange=true",
+                  "--max-connection-per-server=16",
+                  "--split=16",
+                  "--min-split-size=1M",
+                  "--file-allocation=none",
+                  "--summary-interval=5",
+                  "--console-log-level=notice",
+                  magnet,
+              ]
+
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd,
+                  stdout=asyncio.subprocess.PIPE,
+                  stderr=asyncio.subprocess.STDOUT,
+              )
+
+              last_edit = 0.0
+              progress_re = re.compile(r'\[#\w+\s+([^\]]+)\]')
+
+              while True:
+                  line_bytes = await proc.stdout.readline()
+                  if not line_bytes:
+                      break
+                  line = line_bytes.decode("utf-8", errors="ignore").strip()
+                  m = progress_re.search(line)
+                  if m:
+                      now = time.time()
+                      if now - last_edit >= 6:
+                          last_edit = now
+                          stats = m.group(1)
+                          await safe_edit(
+                              status_msg,
+                              f"🧲 **Downloading Magnet...**\n🎬 `{RAW_TITLE}`\n\n📊 `{stats}`"
+                          )
+
+              await proc.wait()
+              if proc.returncode != 0:
+                  raise RuntimeError(f"Magnet download failed (aria2c exit {proc.returncode}) — seeders lekapovachu.")
+
+              candidates = []
+              for root, _, files in os.walk(dl_dir):
+                  for fn in files:
+                      if fn.lower().endswith(VIDEO_EXTS):
+                          candidates.append(os.path.join(root, fn))
+
+              if not candidates:
+                  raise RuntimeError("Magnet lo video file (.mkv/.mp4) emi dorakaledu.")
+
+              # Pick largest video file (ignores small sample clips)
+              return max(candidates, key=os.path.getsize)
 
           async def main():
+              global RAW_TITLE
               t0 = time.time()
               loop = asyncio.get_running_loop()
               os.makedirs("out_audio", exist_ok=True)
@@ -323,34 +249,47 @@ jobs:
                   retry_delay=5,
               )
               await client.start(bot_token=BOT_TOKEN)
-              if not SESSION:
-                  print("WARNING: TG_SESSION secret ledu. One-time generate chesi GitHub Secrets lo add chey.")
 
+              mode_icon = "🧲 Magnet" if MAGNET_LINK else "⚡ Telegram"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"⚡ **Workflow Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
+                  f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Initializing..."
               )
 
+              movie_file = None
               try:
-                  msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
-                  if not msg or not msg.media:
-                      await safe_edit(status_msg, "❌ Movie file dorakaledu.")
-                      return
+                  if MAGNET_LINK:
+                      movie_file = await download_magnet(MAGNET_LINK, status_msg)
+                      # Downloaded file name nunchi exact clean title teesko (language detection ki baguntundi)
+                      file_base = os.path.splitext(os.path.basename(movie_file))[0]
+                      if file_base:
+                          RAW_TITLE = clean_title(file_base)
+                  else:
+                      msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
+                      if not msg or not msg.media:
+                          await safe_edit(status_msg, "❌ Movie file dorakaledu.")
+                          return
 
-                  file_size = getattr(msg.file, "size", 0) or 0
-                  if file_size > 4 * 1024 * 1024 * 1024:
-                      gb = round(file_size / (1024 ** 3), 2)
-                      await safe_edit(
+                      file_size = getattr(msg.file, "size", 0) or 0
+                      if file_size > 4 * 1024 * 1024 * 1024:
+                          gb = round(file_size / (1024 ** 3), 2)
+                          await safe_edit(
+                              status_msg,
+                              f"❌ **File too large ({gb} GB)!**\nTelegram max limit **4 GB** matrame."
+                          )
+                          return
+
+                      await safe_edit(status_msg, f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
+                      movie_file = await with_retry(
+                          lambda: client.download_media(
+                              msg,
+                              file="./movie_src",
+                              progress_callback=make_progress(
+                                  status_msg, f"⬇️ **Downloading**\n🎬 `{RAW_TITLE}`", loop
+                              ),
+                          ),
                           status_msg,
-                          f"❌ **File too large ({gb} GB)!**\nTelegram max limit **4 GB** matrame."
                       )
-                      return
-
-                  ext = getattr(msg.file, "ext", None) or ".mkv"
-                  out_path = f"./movie_src{ext}"
-
-                  await safe_edit(status_msg, f"⬇️ **Starting High-Speed Download...**\n🎬 `{RAW_TITLE}`")
-                  movie_file = await smart_download(client, msg, out_path, status_msg, loop)
 
                   if not movie_file or not os.path.exists(movie_file):
                       await safe_edit(status_msg, "❌ Download failed — file save avvaledu.")
@@ -406,8 +345,10 @@ jobs:
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+                  # Free disk space before uploading
                   if os.path.exists(movie_file):
                       os.remove(movie_file)
+                  shutil.rmtree("magnet_dl", ignore_errors=True)
 
                   total_tracks = len(tracks_info)
                   for n, tr in enumerate(tracks_info, start=1):
@@ -446,6 +387,7 @@ jobs:
                   await safe_edit(status_msg, f"❌ **Error:** `{e}`")
                   raise
               finally:
+                  shutil.rmtree("magnet_dl", ignore_errors=True)
                   await client.disconnect()
 
           asyncio.run(main())
