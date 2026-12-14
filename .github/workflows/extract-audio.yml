@@ -32,7 +32,7 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: Download, Extract & Upload
+      - name: High-Speed 4-Worker Download, Extract & Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -48,7 +48,13 @@ jobs:
           from telethon import TelegramClient
           from telethon.sessions import StringSession
           from telethon.errors import FloodWaitError, RpcCallFailError
-          from telethon.tl.types import DocumentAttributeAudio
+          from telethon.network import ConnectionTcpFull
+          from telethon.network.mtprotosender import MTProtoSender
+          from telethon.tl.alltlobjects import LAYER
+          from telethon.tl.functions import InvokeWithLayerRequest, InitConnectionRequest
+          from telethon.tl.functions.help import GetConfigRequest
+          from telethon.tl.functions.upload import GetFileRequest
+          from telethon.tl.types import DocumentAttributeAudio, InputDocumentFileLocation
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -108,12 +114,14 @@ jobs:
                   pass
 
           def make_progress(status_msg, label, loop):
-              state = {"last": 0.0}
+              state = {"last": 0.0, "start": time.time()}
               def cb(done, total):
                   now = time.time()
                   if now - state["last"] < 5 and total and done < total:
                       return
                   state["last"] = now
+                  elapsed = max(0.1, now - state["start"])
+                  speed_mb = (done / 1048576) / elapsed
                   pct = (done / total * 100) if total else 0
                   filled = int(min(10, pct // 10))
                   bar = "█" * filled + "░" * (10 - filled)
@@ -121,7 +129,7 @@ jobs:
                   txt = (
                       f"{label}\n"
                       f"`{bar}` **{pct:.1f}%**\n"
-                      f"📦 `{done/1048576:.1f} / {total_mb:.1f} MB`"
+                      f"📦 `{done/1048576:.1f} / {total_mb:.1f} MB` • ⚡ `{speed_mb:.1f} MB/s`"
                   )
                   loop.create_task(safe_edit(status_msg, txt))
               return cb
@@ -143,6 +151,163 @@ jobs:
                           f"⚠️ Telegram glitch (Attempt {attempt+1}/{tries}), 15s lo retry chestunna..."
                       )
                       await asyncio.sleep(15)
+
+          async def open_extra_sender(client, dc, auth_key):
+              sender = MTProtoSender(auth_key, loggers=client._log, retries=5, delay=2)
+              conn = ConnectionTcpFull(dc.ip_address, dc.port, dc.id, loggers=client._log)
+              await sender.connect(conn)
+              init_req = InvokeWithLayerRequest(
+                  LAYER,
+                  InitConnectionRequest(
+                      api_id=API_ID,
+                      device_model="GitHubRunner",
+                      system_version="Ubuntu",
+                      app_version="1.0",
+                      system_lang_code="en",
+                      lang_pack="",
+                      lang_code="en",
+                      query=GetConfigRequest(),
+                  ),
+              )
+              await sender.send(init_req)
+              return sender
+
+          async def parallel_download(client, msg, out_path, status_msg, loop, workers=4):
+              doc = msg.document
+              if not doc or not doc.size or doc.size < 20 * 1024 * 1024:
+                  return await client.download_media(
+                      msg,
+                      file=out_path,
+                      progress_callback=make_progress(status_msg, f"⬇️ **Downloading**\n🎬 `{RAW_TITLE}`", loop),
+                  )
+
+              dc_id = doc.dc_id
+              total_size = doc.size
+              dc = await client._get_dc(dc_id)
+              location = InputDocumentFileLocation(
+                  id=doc.id,
+                  access_hash=doc.access_hash,
+                  file_reference=doc.file_reference,
+                  thumb_size="",
+              )
+
+              senders = []
+              try:
+                  # 1. Establish base auth_key (only ONE ExportAuthorizationRequest if foreign DC)
+                  if dc_id == client.session.dc_id:
+                      auth_key = client.session.auth_key
+                      senders.append(await open_extra_sender(client, dc, auth_key))
+                  else:
+                      s0 = await client._create_exported_sender(dc_id)
+                      senders.append(s0)
+                      auth_key = s0.auth_key
+
+                  # 2. Open remaining workers gently (0.4s stagger to avoid DC spam)
+                  for _ in range(workers - 1):
+                      await asyncio.sleep(0.4)
+                      try:
+                          senders.append(await open_extra_sender(client, dc, auth_key))
+                      except Exception as e:
+                          print(f"Extra worker skipped: {e}", flush=True)
+
+                  print(f"Parallel download started with {len(senders)} worker(s) on DC {dc_id}", flush=True)
+
+                  part_size = 512 * 1024  # 512 KB chunks
+                  queue = asyncio.Queue()
+                  for offset in range(0, total_size, part_size):
+                      queue.put_nowait(offset)
+
+                  done_bytes = 0
+                  t_start = time.time()
+                  last_edit = 0.0
+                  label = f"⬇️ **High-Speed Download ({len(senders)}x)**\n🎬 `{RAW_TITLE}`"
+
+                  with open(out_path, "wb") as f:
+                      async def worker(sender):
+                          nonlocal done_bytes, last_edit
+                          while not queue.empty():
+                              try:
+                                  offset = queue.get_nowait()
+                              except asyncio.QueueEmpty:
+                                  break
+
+                              chunk_bytes = None
+                              for attempt in range(4):
+                                  try:
+                                      res = await sender.send(
+                                          GetFileRequest(location=location, offset=offset, limit=part_size)
+                                      )
+                                      if not hasattr(res, "bytes"):
+                                          raise RuntimeError("CDN redirect unsupported in parallel mode")
+                                      chunk_bytes = res.bytes
+                                      break
+                                  except FloodWaitError as fw:
+                                      if fw.seconds > 60:
+                                          raise
+                                      await asyncio.sleep(fw.seconds + 2)
+                                  except Exception:
+                                      if attempt == 3:
+                                          raise
+                                      await asyncio.sleep(2 * (attempt + 1))
+
+                              f.seek(offset)
+                              f.write(chunk_bytes)
+                              done_bytes += len(chunk_bytes)
+
+                              now = time.time()
+                              if now - last_edit >= 5 or done_bytes >= total_size:
+                                  last_edit = now
+                                  elapsed = max(0.1, now - t_start)
+                                  speed_mb = (done_bytes / 1048576) / elapsed
+                                  pct = min(100.0, (done_bytes / total_size) * 100)
+                                  filled = int(min(10, pct // 10))
+                                  bar = "█" * filled + "░" * (10 - filled)
+                                  txt = (
+                                      f"{label}\n"
+                                      f"`{bar}` **{pct:.1f}%**\n"
+                                      f"📦 `{done_bytes/1048576:.1f} / {total_size/1048576:.1f} MB` • ⚡ `{speed_mb:.1f} MB/s`"
+                                  )
+                                  loop.create_task(safe_edit(status_msg, txt))
+
+                      await asyncio.gather(*(worker(s) for s in senders))
+
+                  if os.path.getsize(out_path) < total_size:
+                      raise RuntimeError("Incomplete file size after parallel download")
+
+                  return out_path
+              finally:
+                  for s in senders:
+                      try:
+                          await s.disconnect()
+                      except Exception:
+                          pass
+
+          async def smart_download(client, msg, out_path, status_msg, loop):
+              try:
+                  return await parallel_download(client, msg, out_path, status_msg, loop, workers=4)
+              except FloodWaitError as e:
+                  if e.seconds > 1800:
+                      raise
+                  await safe_edit(status_msg, f"⏳ Flood wait {e.seconds}s... wait chesi Standard Download lo resume chestha.")
+                  await asyncio.sleep(e.seconds + 5)
+              except Exception as e:
+                  print(f"Parallel download fallback ({type(e).__name__}: {e})", flush=True)
+                  await safe_edit(
+                      status_msg,
+                      f"⚠️ **Parallel glitch ({type(e).__name__}), switching to Standard Download...**\n🎬 `{RAW_TITLE}`"
+                  )
+
+              if os.path.exists(out_path):
+                  os.remove(out_path)
+
+              return await with_retry(
+                  lambda: client.download_media(
+                      msg,
+                      file=out_path,
+                      progress_callback=make_progress(status_msg, f"⬇️ **Standard Download**\n🎬 `{RAW_TITLE}`", loop),
+                  ),
+                  status_msg,
+              )
 
           async def main():
               t0 = time.time()
@@ -181,15 +346,11 @@ jobs:
                       )
                       return
 
-                  await safe_edit(status_msg, f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
-                  movie_file = await with_retry(
-                      lambda: client.download_media(
-                          msg,
-                          file="./movie_src",
-                          progress_callback=make_progress(status_msg, f"⬇️ **Downloading**\n🎬 `{RAW_TITLE}`", loop),
-                      ),
-                      status_msg,
-                  )
+                  ext = getattr(msg.file, "ext", None) or ".mkv"
+                  out_path = f"./movie_src{ext}"
+
+                  await safe_edit(status_msg, f"⬇️ **Starting High-Speed Download...**\n🎬 `{RAW_TITLE}`")
+                  movie_file = await smart_download(client, msg, out_path, status_msg, loop)
 
                   if not movie_file or not os.path.exists(movie_file):
                       await safe_edit(status_msg, "❌ Download failed — file save avvaledu.")
@@ -231,7 +392,7 @@ jobs:
                           lang = title_langs[idx] if idx < len(title_langs) else f"Track {idx+1}"
 
                       codec_raw = (st.get("codec_name") or "audio").lower()
-                      ext = CODEC_EXT.get(codec_raw, "mka")
+                      a_ext = CODEC_EXT.get(codec_raw, "mka")
                       ch = st.get("channels")
                       ch_desc = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else "")))
 
@@ -239,9 +400,9 @@ jobs:
                       br_str = f"{round(int(bps) / 1000)} kbps" if bps and str(bps).isdigit() else ""
                       desc = " • ".join([p for p in [codec_raw.upper(), ch_desc, br_str] if p]) or "Original Audio"
 
-                      out_path = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{ext}"
-                      ffmpeg_cmd += ["-vn", "-map", f"0:a:{idx}", "-c:a", "copy", out_path]
-                      tracks_info.append({"path": out_path, "lang": lang, "desc": desc})
+                      a_out = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{a_ext}"
+                      ffmpeg_cmd += ["-vn", "-map", f"0:a:{idx}", "-c:a", "copy", a_out]
+                      tracks_info.append({"path": a_out, "lang": lang, "desc": desc})
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
