@@ -32,7 +32,7 @@ jobs:
       - name: Install FFmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: Fast Download, Extract & Upload with Auto-Retry
+      - name: Fast Download, Extract & Upload with 6-Connection Patch
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -47,6 +47,10 @@ jobs:
           from telethon import TelegramClient
           from telethon.tl.types import DocumentAttributeAudio
           from FastTelethonhelper import fast_download, fast_upload
+          from FastTelethonhelper.FastTelethon import ParallelTransferrer
+
+          # Lock parallel connections to 6 (High-Speed + Prevents Telegram DC RpcCallFailError)
+          ParallelTransferrer._get_connection_count = lambda self, file_size, max_count=6, full_size=100*1024*1024: 6
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -161,7 +165,7 @@ jobs:
                       )
                       return
 
-                  await status_msg.edit(f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
+                  await status_msg.edit(f"⬇️ **Starting High-Speed Download...**\n🎬 `{RAW_TITLE}`")
                   movie_file = await safe_download(client, msg, status_msg, folder="./")
 
                   await status_msg.edit(
