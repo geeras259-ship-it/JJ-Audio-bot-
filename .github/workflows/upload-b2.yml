@@ -439,7 +439,7 @@ jobs:
                   # 4. Ultra-Fast Upload Main HD File to B2
                   hd_size_gb = await upload_with_rclone(out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
 
-                  # 5. Fast Convert to Sharp 480p Data Saver with Live Progress
+                  # 5. Fast Convert to Compact 480p Data Saver (Original Dolby Audio Kept)
                   out_480_name = f"{SAFE_FILE_TITLE} - 480p DataSaver.mkv"
                   out_480_mkv = f"work/{out_480_name}"
 
@@ -448,11 +448,11 @@ jobs:
                       "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
                       "-map_metadata", "0",
                       "-vf", "scale=-2:480",
-                      "-c:v", "libx264", "-preset", "superfast", "-crf", "26",
-                      "-maxrate", "600k", "-bufsize", "1200k",
+                      "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
+                      "-maxrate", "300k", "-bufsize", "600k",
                       "-threads", "0",
                       "-pix_fmt", "yuv420p",
-                      "-c:a", "eac3", "-b:a", "192k",
+                      "-c:a", "copy",
                       "-c:s", "copy",
                       out_480_mkv
                   ]
@@ -475,7 +475,7 @@ jobs:
                       f"✅ **Both Files Uploaded to B2 in {total_time}!**\n\n"
                       f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
                       f"📱 **Data Saver:** `{out_480_name}` ({sd_size_gb} GB)\n"
-                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (HD: Original / 480p: Dolby 192kbps)\n"
+                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (Original Dolby Kept)\n"
                       f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
                       f"🪣 **Bucket:** `{B2_BUCKET}`\n\n"
                       f"🔒 Temporary B2 keys cleared."
