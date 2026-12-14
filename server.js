@@ -12,16 +12,19 @@ const GITHUB_REPO = process.env.GITHUB_REPO;
 const EXTRACT_WORKFLOW = process.env.WORKFLOW_FILE || "extract-audio.yml";
 const B2_WORKFLOW = "upload-b2.yml";
 const ADMIN_ID = process.env.ADMIN_ID;
-const B2_LIMIT_GB = 9.8; // 10 GB free limit with 200 MB safety buffer
+const B2_LIMIT_GB = 9.8;
 const ACCOUNTS_FILE = ".b2_accounts.enc";
 
 const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const userState = new Map();
 const jobQueue = [];
+const activeTrackJobs = new Map(); // jobId -> interactive track selection state
 let isProcessing = false;
 let currentJob = null;
 let b2Accounts = [];
 let accountsSha = null;
+
+const AUDIO_EXT_REGEX = /\.(mp3|m4a|aac|ac3|eac3|dts|opus|flac|wav|mka|ogg)$/i;
 
 function esc(str = "") {
   return String(str)
@@ -30,7 +33,17 @@ function esc(str = "") {
     .replace(/>/g, "&gt;");
 }
 
-// --- AES-256-GCM Encryption (using BOT_TOKEN as key) ---
+function isAudioOnlyMedia(msg) {
+  if (msg.audio || msg.voice) return true;
+  if (msg.document) {
+    const mime = (msg.document.mime_type || "").toLowerCase();
+    const fname = (msg.document.file_name || "").toLowerCase();
+    if (mime.startsWith("audio/") || AUDIO_EXT_REGEX.test(fname)) return true;
+  }
+  return false;
+}
+
+// --- AES-256-GCM Encryption ---
 function getEncKey() {
   return crypto.createHash("sha256").update(BOT_TOKEN || "default_secret").digest();
 }
@@ -99,10 +112,7 @@ async function saveB2Accounts() {
       body: JSON.stringify(body),
     }
   );
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`GitHub Save Error: ${errText}`);
-  }
+  if (!res.ok) throw new Error(`GitHub Save Error: ${await res.text()}`);
   const data = await res.json();
   accountsSha = data.content?.sha || accountsSha;
 }
@@ -246,6 +256,9 @@ async function cancelRunningWorkflows() {
 
 async function cancelAllJobs(chatId, msgId = null) {
   userState.delete(chatId);
+  for (const [, tj] of activeTrackJobs) {
+    if (tj.chatId === chatId) tj.status = "cancelled";
+  }
   const clearedQueue = jobQueue.length;
   jobQueue.length = 0;
   isProcessing = false;
@@ -260,6 +273,63 @@ async function cancelAllJobs(chatId, msgId = null) {
 
   if (msgId) return editMsg(chatId, msgId, txt, MAIN_MENU_BTN);
   return sendMsg(chatId, txt, MAIN_MENU_BTN);
+}
+
+// --- Track Selection Menu UI ---
+function buildTrackMenuUI(tj) {
+  const keptCount = tj.keepIndices.length;
+  const extraCount = tj.extraAudioIds.length;
+
+  let text =
+    `🎧 <b>Audio Track Manager</b>\n` +
+    `🎬 <b>${esc(tj.movieTitle)}</b>\n\n` +
+    `Original tracks (${keptCount}/${tj.tracks.length} kept):\n`;
+
+  tj.tracks.forEach((tr) => {
+    const isKept = tj.keepIndices.includes(tr.index);
+    const icon = isKept ? "✅" : "❌";
+    text += `${icon} <b>Track ${tr.index + 1}:</b> ${esc(tr.lang)} (${esc(tr.desc)})\n`;
+  });
+
+  if (extraCount > 0) {
+    text += `\n➕ <b>Added Extra Audios (${extraCount}):</b>\n`;
+    tj.extraAudioNames.forEach((n, i) => {
+      text += `   ${i + 1}. ${esc(n)}\n`;
+    });
+  }
+
+  text +=
+    `\n💡 <i>Track click chesi remove/restore chey. Extra audio add cheyyalante direct ga ee chat lo audio file(s) forward chey!</i>`;
+
+  const buttons = tj.tracks.map((tr) => {
+    const isKept = tj.keepIndices.includes(tr.index);
+    return [
+      {
+        text: isKept
+          ? `🗑 Remove: ${tr.lang} (${tr.desc})`
+          : `♻️ Restore: ${tr.lang} (${tr.desc})`,
+        callback_data: isKept
+          ? `ask_rm_tr_${tj.jobId}_${tr.index}`
+          : `restore_tr_${tj.jobId}_${tr.index}`,
+      },
+    ];
+  });
+
+  if (extraCount > 0) {
+    buttons.push([
+      {
+        text: `🗑 Clear Extra Audios (${extraCount})`,
+        callback_data: `ask_clr_ext_${tj.jobId}`,
+      },
+    ]);
+  }
+
+  buttons.push([
+    { text: "🚀 Confirm & Upload to B2", callback_data: `confirm_tr_${tj.jobId}` },
+    { text: "❌ Cancel Job", callback_data: `cancel_tr_${tj.jobId}` },
+  ]);
+
+  return { text, buttons };
 }
 
 // --- Auto-Queue Processor ---
@@ -309,26 +379,28 @@ async function processQueue() {
 
     const baseUrl = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
     const callbackUrl = baseUrl ? `${baseUrl}/job-done/${BOT_TOKEN}` : "";
+    const jobId = crypto.randomBytes(4).toString("hex");
 
     const gh = await triggerWorkflow(B2_WORKFLOW, {
+      job_id: jobId,
       chat_id: String(job.chatId),
       movie_msg_id: String(job.movieMsgId),
-      audio_msg_ids: job.audioIds.length ? job.audioIds.join(",") : "none",
       movie_title: job.movieTitle,
       b2_key_id: selected.keyId,
       b2_app_key: selected.appKey,
       b2_bucket: selected.bucket,
+      bot_base_url: baseUrl,
       callback_url: callbackUrl,
     });
 
     if (gh.ok) {
       await sendMsg(
         job.chatId,
-        `🚀 <b>Auto-Routed & Started!</b>\n` +
+        `🚀 <b>Auto-Routed & Downloading!</b>\n` +
           `🎬 <b>${esc(job.movieTitle)}</b>\n` +
           `☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n` +
           `📊 Live Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b>\n` +
-          `📋 Remaining in Queue: <b>${jobQueue.length}</b>`
+          `⏳ Download avvagane audio tracks menu chupistha...`
       );
     } else {
       await sendMsg(job.chatId, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
@@ -365,26 +437,6 @@ const ADD_B2_STEP1_TEXT =
   "1️⃣ Mundhu nee <b>Key ID</b> pampu:\n" +
   "<i>(Auto-delete avuthundi & encrypted ga save avuthundi)</i>";
 
-function getAudioStepUI(state) {
-  const count = state.audioIds.length;
-  const text =
-    `🎬 Movie: <b>${esc(state.movieTitle)}</b>\n` +
-    `🎧 Added Audios: <b>${count}</b>\n\n` +
-    "Audio files add cheyyalante forward chey, lekapothe button click chey:";
-  const row1 =
-    count > 0
-      ? [
-          { text: `✅ Add to Queue (${count} Audio)`, callback_data: "queue_movie" },
-          { text: "⏭ Skip Audio", callback_data: "queue_skip_audio" },
-        ]
-      : [{ text: "🚀 Start / Add to Queue", callback_data: "queue_skip_audio" }];
-  const row2 = [
-    { text: "⬅️ Back", callback_data: "back_to_movie" },
-    { text: "❌ Cancel", callback_data: "cancel" },
-  ];
-  return { text, buttons: [row1, row2] };
-}
-
 function getManageB2UI() {
   if (!b2Accounts.length) {
     return {
@@ -396,7 +448,7 @@ function getManageB2UI() {
     };
   }
   const buttons = b2Accounts.map((a, idx) => [
-    { text: `🗑 Delete ${a.name} (${a.bucket})`, callback_data: `del_b2_${idx}` },
+    { text: `🗑 Delete ${a.name} (${a.bucket})`, callback_data: `ask_del_b2_${idx}` },
   ]);
   buttons.push([{ text: "➕ Add New B2", callback_data: "add_b2" }]);
   buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
@@ -409,6 +461,45 @@ function getManageB2UI() {
 // --- Routes ---
 app.get("/", (req, res) => {
   res.json({ status: "ok", accounts: b2Accounts.length, queued: jobQueue.length, active: isProcessing });
+});
+
+// GitHub Actions posts scanned tracks here after downloading the movie
+app.post(`/track-select/${BOT_TOKEN}`, async (req, res) => {
+  try {
+    const { job_id, chat_id, movie_title, tracks } = req.body;
+    const tj = {
+      jobId: job_id,
+      chatId: Number(chat_id),
+      movieTitle: movie_title,
+      tracks: tracks || [],
+      keepIndices: (tracks || []).map((t) => t.index),
+      extraAudioIds: [],
+      extraAudioNames: [],
+      status: "waiting",
+      promptMsgId: null,
+    };
+
+    const ui = buildTrackMenuUI(tj);
+    const sent = await sendMsg(tj.chatId, ui.text, ui.buttons);
+    tj.promptMsgId = sent?.result?.message_id;
+    activeTrackJobs.set(job_id, tj);
+    userState.set(tj.chatId, { mode: "track_select", jobId: job_id, promptMsgId: tj.promptMsgId });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("Track Select Error:", err);
+    res.status(500).json({ ok: false });
+  }
+});
+
+// GitHub Actions polls this endpoint until user confirms or cancels
+app.get(`/job-decision/${BOT_TOKEN}/:jobId`, (req, res) => {
+  const tj = activeTrackJobs.get(req.params.jobId);
+  if (!tj) return res.json({ status: "cancelled" });
+  res.json({
+    status: tj.status,
+    keep_indices: tj.keepIndices,
+    extra_audio_ids: tj.extraAudioIds,
+  });
 });
 
 app.post(`/job-done/${BOT_TOKEN}`, (req, res) => {
@@ -435,8 +526,110 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       await answerCallback(cb.id);
-      const state = userState.get(chatId);
 
+      // --- Interactive Audio Track Manager Callbacks ---
+      if (data.startsWith("ask_rm_tr_")) {
+        const [, , , jobId, idxStr] = data.split("_");
+        const idx = parseInt(idxStr, 10);
+        const tj = activeTrackJobs.get(jobId);
+        if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
+        const tr = tj.tracks.find((t) => t.index === idx);
+        return editMsg(
+          chatId,
+          msgId,
+          `⚠️ <b>Delete Confirmation</b>\n\nEe audio track ni remove cheyyala?\n🎧 <b>Track ${idx + 1}:</b> ${esc(tr?.lang)} (${esc(tr?.desc)})`,
+          [
+            [
+              { text: "✅ Yes, Remove", callback_data: `do_rm_tr_${jobId}_${idx}` },
+              { text: "↩️ Cancel", callback_data: `back_tr_${jobId}` },
+            ],
+          ]
+        );
+      }
+
+      if (data.startsWith("do_rm_tr_")) {
+        const [, , , jobId, idxStr] = data.split("_");
+        const idx = parseInt(idxStr, 10);
+        const tj = activeTrackJobs.get(jobId);
+        if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
+        tj.keepIndices = tj.keepIndices.filter((i) => i !== idx);
+        const ui = buildTrackMenuUI(tj);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data.startsWith("restore_tr_")) {
+        const [, , jobId, idxStr] = data.split("_");
+        const idx = parseInt(idxStr, 10);
+        const tj = activeTrackJobs.get(jobId);
+        if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
+        if (!tj.keepIndices.includes(idx)) tj.keepIndices.push(idx);
+        tj.keepIndices.sort((a, b) => a - b);
+        const ui = buildTrackMenuUI(tj);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data.startsWith("ask_clr_ext_")) {
+        const jobId = data.replace("ask_clr_ext_", "");
+        const tj = activeTrackJobs.get(jobId);
+        if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
+        return editMsg(
+          chatId,
+          msgId,
+          `⚠️ <b>Delete Confirmation</b>\n\nAdd chesina <b>${tj.extraAudioIds.length} extra audio(s)</b> ni clear cheyyala?`,
+          [
+            [
+              { text: "✅ Yes, Clear All", callback_data: `do_clr_ext_${jobId}` },
+              { text: "↩️ Cancel", callback_data: `back_tr_${jobId}` },
+            ],
+          ]
+        );
+      }
+
+      if (data.startsWith("do_clr_ext_")) {
+        const jobId = data.replace("do_clr_ext_", "");
+        const tj = activeTrackJobs.get(jobId);
+        if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
+        tj.extraAudioIds = [];
+        tj.extraAudioNames = [];
+        const ui = buildTrackMenuUI(tj);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data.startsWith("back_tr_")) {
+        const jobId = data.replace("back_tr_", "");
+        const tj = activeTrackJobs.get(jobId);
+        if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
+        const ui = buildTrackMenuUI(tj);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data.startsWith("confirm_tr_")) {
+        const jobId = data.replace("confirm_tr_", "");
+        const tj = activeTrackJobs.get(jobId);
+        if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
+        if (tj.keepIndices.length === 0 && tj.extraAudioIds.length === 0) {
+          return answerCallback(cb.id, "⚠️ At least 1 audio track select chey!");
+        }
+        tj.status = "confirmed";
+        userState.delete(chatId);
+        return editMsg(
+          chatId,
+          msgId,
+          `✅ <b>Confirmed!</b>\n🎬 <b>${esc(tj.movieTitle)}</b>\n` +
+            `🎧 Kept Original: <b>${tj.keepIndices.length}</b> • Added Extra: <b>${tj.extraAudioIds.length}</b>\n\n` +
+            `⚙️ Remuxing & Uploading to B2 started...`
+        );
+      }
+
+      if (data.startsWith("cancel_tr_")) {
+        const jobId = data.replace("cancel_tr_", "");
+        const tj = activeTrackJobs.get(jobId);
+        if (tj) tj.status = "cancelled";
+        userState.delete(chatId);
+        return editMsg(chatId, msgId, "🛑 <b>Job Cancelled!</b>\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
+      }
+
+      // --- Standard Menu Callbacks ---
       if (data === "cancel") {
         userState.delete(chatId);
         return editMsg(chatId, msgId, MAIN_MENU_TEXT, MAIN_MENU_BTN);
@@ -458,8 +651,26 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(chatId, msgId, ui.text, ui.buttons);
       }
 
-      if (data.startsWith("del_b2_")) {
-        const idx = parseInt(data.replace("del_b2_", ""), 10);
+      // B2 Account Delete Confirmation
+      if (data.startsWith("ask_del_b2_")) {
+        const idx = parseInt(data.replace("ask_del_b2_", ""), 10);
+        const acc = b2Accounts[idx];
+        if (!acc) return editMsg(chatId, msgId, "⚠️ Account not found.", MAIN_MENU_BTN);
+        return editMsg(
+          chatId,
+          msgId,
+          `⚠️ <b>Delete Confirmation</b>\n\n<b>${acc.name}</b> (<code>${esc(acc.bucket)}</code>) account ni delete cheyyala?`,
+          [
+            [
+              { text: "✅ Yes, Delete", callback_data: `do_del_b2_${idx}` },
+              { text: "↩️ Cancel", callback_data: "manage_b2" },
+            ],
+          ]
+        );
+      }
+
+      if (data.startsWith("do_del_b2_")) {
+        const idx = parseInt(data.replace("do_del_b2_", ""), 10);
         if (!isNaN(idx) && b2Accounts[idx]) {
           b2Accounts.splice(idx, 1);
           b2Accounts.forEach((a, i) => (a.name = `B2_${i + 1}`));
@@ -524,41 +735,14 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         );
       }
 
-      if (data === "mode_b2" || data === "back_to_movie") {
+      if (data === "mode_b2") {
         userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: msgId });
         return editMsg(
           chatId,
           msgId,
-          "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie file(s) forward chey (up to 4 GB). Bot automatic ga best B2 account select chestundi.",
+          "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie (Video) file forward chey (up to 4 GB).\n\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
           [[{ text: "⬅️ Back", callback_data: "cancel" }]]
         );
-      }
-
-      if (!state) {
-        return editMsg(chatId, msgId, "⚠️ Session expired.\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
-      }
-
-      if (data === "queue_movie" || data === "queue_skip_audio") {
-        const audioIds = data === "queue_skip_audio" ? [] : state.audioIds;
-        jobQueue.push({
-          chatId,
-          movieMsgId: state.movieMsgId,
-          movieTitle: state.movieTitle,
-          fileSize: state.fileSize,
-          audioIds,
-        });
-
-        const pos = jobQueue.length;
-        userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: null });
-
-        await editMsg(
-          chatId,
-          msgId,
-          `✅ <b>Added to Queue (#${pos}):</b> ${esc(state.movieTitle)}\n\n` +
-            `👉 Inko movie forward cheyyalante direct ga pampu, leda /cancel tho stop chey.`
-        );
-        processQueue();
-        return;
       }
       return;
     }
@@ -605,7 +789,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (text === "/b2") {
       const sent = await sendMsg(
         chatId,
-        "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie file(s) forward chey (up to 4 GB). Bot automatic ga best B2 account select chestundi.",
+        "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie (Video) file forward chey (up to 4 GB).\n\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
         [[{ text: "⬅️ Back", callback_data: "cancel" }]]
       );
       userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
@@ -730,6 +914,17 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       const captionFirstLine = (msg.caption || "").split("\n")[0].trim();
       const movieTitle = captionFirstLine || fileName.replace(/\.[^/.]+$/, "");
 
+      // Adding extra audio while Track Manager menu is open
+      if (state?.mode === "track_select") {
+        const tj = activeTrackJobs.get(state.jobId);
+        if (tj && tj.status === "waiting") {
+          tj.extraAudioIds.push(String(msgId));
+          tj.extraAudioNames.push(fileName);
+          const ui = buildTrackMenuUI(tj);
+          return editMsg(chatId, tj.promptMsgId, ui.text, ui.buttons);
+        }
+      }
+
       if (!state) {
         return sendMsg(chatId, "⚠️ Mundhu option select chey:", MAIN_MENU_BTN);
       }
@@ -749,25 +944,27 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (state.mode === "b2_wait_movie") {
-        const newState = {
-          mode: "b2_wait_audios",
+        if (isAudioOnlyMedia(msg)) {
+          return sendMsg(
+            chatId,
+            "❌ <b>Idi Audio file!</b>\nMundhu <b>Movie (Video)</b> file forward chey. Download ayyaka extra audio add chese option vastundi."
+          );
+        }
+
+        jobQueue.push({
+          chatId,
           movieMsgId: msgId,
           movieTitle,
           fileSize,
-          audioIds: [],
-          promptMsgId: null,
-        };
-        const ui = getAudioStepUI(newState);
-        const sent = await sendMsg(chatId, ui.text, ui.buttons);
-        newState.promptMsgId = sent?.result?.message_id;
-        userState.set(chatId, newState);
+        });
+        const pos = jobQueue.length;
+        await sendMsg(
+          chatId,
+          `✅ <b>Added to Queue (#${pos}):</b> ${esc(movieTitle)}\n` +
+            `⏳ Download ayyaka audio tracks select chese menu vastundi.`
+        );
+        processQueue();
         return;
-      }
-
-      if (state.mode === "b2_wait_audios") {
-        state.audioIds.push(String(msgId));
-        const ui = getAudioStepUI(state);
-        return updateOrSend(chatId, state, `🎧 Audio #${state.audioIds.length} added!\n\n` + ui.text, ui.buttons);
       }
     }
   } catch (err) {
