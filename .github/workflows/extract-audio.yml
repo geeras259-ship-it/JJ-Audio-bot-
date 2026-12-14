@@ -13,6 +13,7 @@ on:
 jobs:
   extract-and-upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -23,33 +24,36 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-telethon-fast
+          key: ${{ runner.os }}-pip-telethon-v2
 
-      - name: Install Fast Telethon deps
-        run: pip install -q telethon cryptg FastTelethonhelper
+      - name: Install deps
+        run: pip install -q telethon cryptg
 
       - name: Install FFmpeg
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
 
-      - name: Fast Download, Extract & Upload with Progress Bar
+      - name: Download, Extract & Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
           TARGET_CHAT_ID: ${{ secrets.TARGET_CHAT_ID }}
           SRC_CHAT_ID: ${{ inputs.chat_id }}
           SRC_MSG_ID: ${{ inputs.message_id }}
           MOVIE_TITLE: ${{ inputs.movie_title }}
         run: |
-          python3 - <<'EOF'
+          python3 -u - <<'EOF'
           import os, json, re, time, asyncio, subprocess
           from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.errors import FloodWaitError, RpcCallFailError
           from telethon.tl.types import DocumentAttributeAudio
-          from FastTelethonhelper import fast_download, fast_upload
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
           BOT_TOKEN = os.environ["BOT_TOKEN"]
+          SESSION = os.environ.get("TG_SESSION", "").strip()
           TARGET_CHAT_ID = int(os.environ["TARGET_CHAT_ID"])
           SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
           SRC_MSG_ID = int(os.environ["SRC_MSG_ID"])
@@ -73,12 +77,10 @@ jobs:
               "mal": "Malayalam", "ml": "Malayalam",
               "eng": "English", "en": "English",
           }
-
           CODEC_EXT = {
               "aac": "m4a", "ac3": "ac3", "eac3": "eac3",
               "dts": "dts", "opus": "opus", "flac": "flac", "mp3": "mp3",
           }
-
           TITLE_LANG_PATTERN = re.compile(
               r'\b(Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng)\b', re.I
           )
@@ -93,16 +95,72 @@ jobs:
 
           def extract_langs_from_title(text):
               found = []
-              for m in TITLE_LANG_PATTERN.findall(text):
-                  full = SHORT_TO_FULL[m.lower()]
+              for mt in TITLE_LANG_PATTERN.findall(text):
+                  full = SHORT_TO_FULL[mt.lower()]
                   if full not in found:
                       found.append(full)
               return found
 
+          async def safe_edit(msg, text):
+              try:
+                  await msg.edit(text)
+              except Exception:
+                  pass
+
+          def make_progress(status_msg, label, loop):
+              state = {"last": 0.0}
+              def cb(done, total):
+                  now = time.time()
+                  if now - state["last"] < 5 and total and done < total:
+                      return
+                  state["last"] = now
+                  pct = (done / total * 100) if total else 0
+                  filled = int(min(10, pct // 10))
+                  bar = "█" * filled + "░" * (10 - filled)
+                  total_mb = total / 1048576 if total else 0
+                  txt = (
+                      f"{label}\n"
+                      f"`{bar}` **{pct:.1f}%**\n"
+                      f"📦 `{done/1048576:.1f} / {total_mb:.1f} MB`"
+                  )
+                  loop.create_task(safe_edit(status_msg, txt))
+              return cb
+
+          async def with_retry(coro_fn, status_msg, tries=3):
+              for attempt in range(tries):
+                  try:
+                      return await coro_fn()
+                  except FloodWaitError as e:
+                      if attempt == tries - 1 or e.seconds > 1800:
+                          raise
+                      await safe_edit(status_msg, f"⏳ Flood wait {e.seconds}s... auto retry avuthundi.")
+                      await asyncio.sleep(e.seconds + 5)
+                  except (RpcCallFailError, ValueError, ConnectionError) as e:
+                      if attempt == tries - 1:
+                          raise
+                      await safe_edit(
+                          status_msg,
+                          f"⚠️ Telegram glitch (Attempt {attempt+1}/{tries}), 15s lo retry chestunna..."
+                      )
+                      await asyncio.sleep(15)
+
           async def main():
               t0 = time.time()
+              loop = asyncio.get_running_loop()
               os.makedirs("out_audio", exist_ok=True)
-              client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+
+              client = TelegramClient(
+                  StringSession(SESSION),
+                  API_ID,
+                  API_HASH,
+                  request_retries=10,
+                  connection_retries=10,
+                  retry_delay=5,
+              )
+              await client.start(bot_token=BOT_TOKEN)
+              if not SESSION:
+                  print("WARNING: TG_SESSION secret ledu. One-time generate chesi GitHub Secrets lo add chey.")
+
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
                   f"⚡ **Workflow Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Connecting to Telegram..."
@@ -111,25 +169,33 @@ jobs:
               try:
                   msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
                   if not msg or not msg.media:
-                      await status_msg.edit("❌ Movie file dorakaledu.")
+                      await safe_edit(status_msg, "❌ Movie file dorakaledu.")
                       return
 
                   file_size = getattr(msg.file, "size", 0) or 0
                   if file_size > 4 * 1024 * 1024 * 1024:
                       gb = round(file_size / (1024 ** 3), 2)
-                      await status_msg.edit(
+                      await safe_edit(
+                          status_msg,
                           f"❌ **File too large ({gb} GB)!**\nTelegram max limit **4 GB** matrame."
                       )
                       return
 
-                  await status_msg.edit(f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
-                  movie_file = await fast_download(
-                      client, msg, reply=status_msg, download_folder="./"
+                  await safe_edit(status_msg, f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
+                  movie_file = await with_retry(
+                      lambda: client.download_media(
+                          msg,
+                          file="./movie_src",
+                          progress_callback=make_progress(status_msg, f"⬇️ **Downloading**\n🎬 `{RAW_TITLE}`", loop),
+                      ),
+                      status_msg,
                   )
 
-                  await status_msg.edit(
-                      f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`"
-                  )
+                  if not movie_file or not os.path.exists(movie_file):
+                      await safe_edit(status_msg, "❌ Download failed — file save avvaledu.")
+                      return
+
+                  await safe_edit(status_msg, f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`")
 
                   probe = json.loads(subprocess.check_output([
                       "ffprobe", "-v", "quiet", "-print_format", "json",
@@ -138,12 +204,12 @@ jobs:
 
                   dur_sec = float(probe.get("format", {}).get("duration", 0) or 0)
                   h, rem = divmod(int(dur_sec), 3600)
-                  m, s = divmod(rem, 60)
-                  runtime_str = f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s"
+                  mi, s = divmod(rem, 60)
+                  runtime_str = f"{h}h {mi:02d}m {s:02d}s" if h else f"{mi}m {s:02d}s"
 
                   audio_streams = [st for st in probe.get("streams", []) if st.get("codec_type") == "audio"]
                   if not audio_streams:
-                      await status_msg.edit("❌ Ee movie lo audio tracks emi levu.")
+                      await safe_edit(status_msg, "❌ Ee movie lo audio tracks emi levu.")
                       return
 
                   title_langs = extract_langs_from_title(RAW_TITLE)
@@ -156,12 +222,11 @@ jobs:
                       code = (tags.get("language") or "").lower()
                       track_title = tags.get("title") or ""
 
-                      # 1. Check ISO language tag -> 2. Check track title -> 3. Match order from movie title
                       lang = LANG_MAP.get(code)
                       if not lang and track_title:
-                          m = TITLE_LANG_PATTERN.search(track_title)
-                          if m:
-                              lang = SHORT_TO_FULL[m.group(1).lower()]
+                          mt = TITLE_LANG_PATTERN.search(track_title)
+                          if mt:
+                              lang = SHORT_TO_FULL[mt.group(1).lower()]
                       if not lang:
                           lang = title_langs[idx] if idx < len(title_langs) else f"Track {idx+1}"
 
@@ -172,7 +237,6 @@ jobs:
 
                       bps = st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng")
                       br_str = f"{round(int(bps) / 1000)} kbps" if bps and str(bps).isdigit() else ""
-
                       desc = " • ".join([p for p in [codec_raw.upper(), ch_desc, br_str] if p]) or "Original Audio"
 
                       out_path = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{ext}"
@@ -185,7 +249,7 @@ jobs:
                       os.remove(movie_file)
 
                   total_tracks = len(tracks_info)
-                  for idx, tr in enumerate(tracks_info, start=1):
+                  for n, tr in enumerate(tracks_info, start=1):
                       size_mb = round(os.path.getsize(tr["path"]) / (1024 * 1024), 2)
                       caption = (
                           f"🎬 **{RAW_TITLE}**\n"
@@ -194,34 +258,31 @@ jobs:
                           f"⏱ **Runtime:** {runtime_str}\n"
                           f"📦 **Size:** {size_mb} MB"
                       )
-
-                      await status_msg.edit(
-                          f"⬆️ **Uploading ({idx}/{total_tracks}) - {tr['lang']}...**"
-                      )
-                      uploaded_file = await fast_upload(
-                          client, tr["path"], reply=status_msg
-                      )
-                      await client.send_file(
-                          TARGET_CHAT_ID,
-                          uploaded_file,
-                          caption=caption,
-                          attributes=[
-                              DocumentAttributeAudio(
+                      label = f"⬆️ **Uploading ({n}/{total_tracks}) - {tr['lang']}**"
+                      await with_retry(
+                          lambda tr=tr, caption=caption, label=label: client.send_file(
+                              TARGET_CHAT_ID,
+                              tr["path"],
+                              caption=caption,
+                              attributes=[DocumentAttributeAudio(
                                   duration=int(dur_sec),
                                   title=f"{RAW_TITLE} - {tr['lang']}",
-                                  performer=tr["desc"]
-                              )
-                          ]
+                                  performer=tr["desc"],
+                              )],
+                              progress_callback=make_progress(status_msg, label, loop),
+                          ),
+                          status_msg,
                       )
 
                   total_time = round(time.time() - t0, 1)
-                  await status_msg.edit(
+                  await safe_edit(
+                      status_msg,
                       f"✅ **Done in {total_time}s!**\n"
                       f"🎬 `{RAW_TITLE}`\n"
                       f"🎧 {total_tracks} uncompressed audio track(s) channel lo upload ayyayi."
                   )
               except Exception as e:
-                  await status_msg.edit(f"❌ **Error:** `{e}`")
+                  await safe_edit(status_msg, f"❌ **Error:** `{e}`")
                   raise
               finally:
                   await client.disconnect()
