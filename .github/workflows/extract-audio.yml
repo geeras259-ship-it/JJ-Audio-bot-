@@ -99,6 +99,24 @@ jobs:
                       found.append(full)
               return found
 
+          async def safe_download(client, msg, status_msg, folder="./"):
+              try:
+                  return await fast_download(client, msg, reply=status_msg, download_folder=folder)
+              except Exception as e:
+                  await status_msg.edit(
+                      f"⚠️ **Fast download glitch ({type(e).__name__}), switching to Standard Download...**\n🎬 `{RAW_TITLE}`"
+                  )
+                  return await client.download_media(msg, file=folder)
+
+          async def safe_upload(client, file_path, status_msg, label):
+              try:
+                  return await fast_upload(client, file_path, reply=status_msg)
+              except Exception as e:
+                  await status_msg.edit(
+                      f"⚠️ **Fast upload glitch ({type(e).__name__}), switching to Standard Upload ({label})...**"
+                  )
+                  return file_path
+
           async def main():
               t0 = time.time()
               os.makedirs("out_audio", exist_ok=True)
@@ -123,9 +141,7 @@ jobs:
                       return
 
                   await status_msg.edit(f"⬇️ **Starting Download...**\n🎬 `{RAW_TITLE}`")
-                  movie_file = await fast_download(
-                      client, msg, reply=status_msg, download_folder="./"
-                  )
+                  movie_file = await safe_download(client, msg, status_msg, folder="./")
 
                   await status_msg.edit(
                       f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`"
@@ -156,7 +172,6 @@ jobs:
                       code = (tags.get("language") or "").lower()
                       track_title = tags.get("title") or ""
 
-                      # 1. Check ISO language tag -> 2. Check track title -> 3. Match order from movie title
                       lang = LANG_MAP.get(code)
                       if not lang and track_title:
                           m = TITLE_LANG_PATTERN.search(track_title)
@@ -195,12 +210,10 @@ jobs:
                           f"📦 **Size:** {size_mb} MB"
                       )
 
-                      await status_msg.edit(
-                          f"⬆️ **Uploading ({idx}/{total_tracks}) - {tr['lang']}...**"
-                      )
-                      uploaded_file = await fast_upload(
-                          client, tr["path"], reply=status_msg
-                      )
+                      label = f"{idx}/{total_tracks} - {tr['lang']}"
+                      await status_msg.edit(f"⬆️ **Uploading ({label})...**")
+                      uploaded_file = await safe_upload(client, tr["path"], status_msg, label)
+
                       await client.send_file(
                           TARGET_CHAT_ID,
                           uploaded_file,
