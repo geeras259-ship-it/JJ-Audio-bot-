@@ -11,6 +11,7 @@ const GITHUB_OWNER = process.env.GITHUB_OWNER;
 const GITHUB_REPO = process.env.GITHUB_REPO;
 const EXTRACT_WORKFLOW = process.env.WORKFLOW_FILE || "extract-audio.yml";
 const B2_WORKFLOW = "upload-b2.yml";
+const B2_AUDIO_WORKFLOW = "upload-b2-audio.yml";
 const ADMIN_ID = process.env.ADMIN_ID;
 const B2_LIMIT_GB = 9.8;
 const ACCOUNTS_FILE = ".b2_accounts.enc";
@@ -18,7 +19,7 @@ const ACCOUNTS_FILE = ".b2_accounts.enc";
 const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const userState = new Map();
 const jobQueue = [];
-const activeTrackJobs = new Map(); // jobId -> interactive track selection state
+const activeTrackJobs = new Map();
 let isProcessing = false;
 let currentJob = null;
 let b2Accounts = [];
@@ -421,7 +422,8 @@ const MAIN_MENU_TEXT =
   "🎬 <b>JJ Audio & Smart B2 Bot Ready!</b>\n\nKindha unna option select chey:";
 const MAIN_MENU_BTN = [
   [{ text: "🎧 Extract Audio", callback_data: "mode_extract" }],
-  [{ text: "☁️ Upload to B2 (Auto-Route)", callback_data: "mode_b2" }],
+  [{ text: "☁️ Upload Movie to B2 (Auto-Route)", callback_data: "mode_b2" }],
+  [{ text: "🎵 Upload Audio to B2 (Direct)", callback_data: "mode_b2_audio" }],
   [
     { text: "📊 B2 Storage", callback_data: "check_storage" },
     { text: "📋 Queue Status", callback_data: "check_queue" },
@@ -463,7 +465,6 @@ app.get("/", (req, res) => {
   res.json({ status: "ok", accounts: b2Accounts.length, queued: jobQueue.length, active: isProcessing });
 });
 
-// GitHub Actions posts scanned tracks here after downloading the movie
 app.post(`/track-select/${BOT_TOKEN}`, async (req, res) => {
   try {
     const { job_id, chat_id, movie_title, tracks } = req.body;
@@ -491,7 +492,6 @@ app.post(`/track-select/${BOT_TOKEN}`, async (req, res) => {
   }
 });
 
-// GitHub Actions polls this endpoint until user confirms or cancels
 app.get(`/job-decision/${BOT_TOKEN}/:jobId`, (req, res) => {
   const tj = activeTrackJobs.get(req.params.jobId);
   if (!tj) return res.json({ status: "cancelled" });
@@ -651,7 +651,6 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(chatId, msgId, ui.text, ui.buttons);
       }
 
-      // B2 Account Delete Confirmation
       if (data.startsWith("ask_del_b2_")) {
         const idx = parseInt(data.replace("ask_del_b2_", ""), 10);
         const acc = b2Accounts[idx];
@@ -744,6 +743,39 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           [[{ text: "⬅️ Back", callback_data: "cancel" }]]
         );
       }
+
+      if (data === "mode_b2_audio") {
+        if (!b2Accounts.length) await loadB2Accounts();
+        if (!b2Accounts.length) {
+          return editMsg(chatId, msgId, "❌ No B2 accounts connected yet.", [
+            [{ text: "➕ Add B2", callback_data: "add_b2" }],
+            [{ text: "⬅️ Back", callback_data: "cancel" }],
+          ]);
+        }
+        const buttons = b2Accounts.map((a, idx) => [
+          { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `pick_aud_b2_${idx}` },
+        ]);
+        buttons.push([{ text: "⬅️ Back", callback_data: "cancel" }]);
+        return editMsg(
+          chatId,
+          msgId,
+          "🎵 <b>Direct Audio Upload to B2</b>\n\nEe audio e bucket lo upload cheyyalo select chey:",
+          buttons
+        );
+      }
+
+      if (data.startsWith("pick_aud_b2_")) {
+        const idx = parseInt(data.replace("pick_aud_b2_", ""), 10);
+        const acc = b2Accounts[idx];
+        if (!acc) return editMsg(chatId, msgId, "⚠️ Account not found.", MAIN_MENU_BTN);
+        userState.set(chatId, { mode: "b2_wait_direct_audio", acc, promptMsgId: msgId });
+        return editMsg(
+          chatId,
+          msgId,
+          `🎵 <b>Bucket Selected:</b> <code>${esc(acc.bucket)}</code>\n\nIppudu audio file(s) forward chey — direct ga ee bucket lo upload avuthayi!`,
+          [[{ text: "⬅️ Main Menu", callback_data: "cancel" }]]
+        );
+      }
       return;
     }
 
@@ -794,6 +826,22 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       );
       userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
       return;
+    }
+
+    if (text === "/b2audio") {
+      if (!b2Accounts.length) await loadB2Accounts();
+      if (!b2Accounts.length) {
+        return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
+      }
+      const buttons = b2Accounts.map((a, idx) => [
+        { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `pick_aud_b2_${idx}` },
+      ]);
+      buttons.push([{ text: "⬅️ Back", callback_data: "cancel" }]);
+      return sendMsg(
+        chatId,
+        "🎵 <b>Direct Audio Upload to B2</b>\n\nEe audio e bucket lo upload cheyyalo select chey:",
+        buttons
+      );
     }
 
     if (text === "/storage") {
@@ -914,7 +962,6 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       const captionFirstLine = (msg.caption || "").split("\n")[0].trim();
       const movieTitle = captionFirstLine || fileName.replace(/\.[^/.]+$/, "");
 
-      // Adding extra audio while Track Manager menu is open
       if (state?.mode === "track_select") {
         const tj = activeTrackJobs.get(state.jobId);
         if (tj && tj.status === "waiting") {
@@ -943,11 +990,31 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return;
       }
 
+      if (state.mode === "b2_wait_direct_audio") {
+        const acc = state.acc;
+        await sendMsg(
+          chatId,
+          `⏳ <b>Starting Direct Audio Upload...</b>\n🎵 ${esc(fileName)}\n🪣 <code>${esc(acc.bucket)}</code>`
+        );
+        const gh = await triggerWorkflow(B2_AUDIO_WORKFLOW, {
+          chat_id: String(chatId),
+          audio_msg_id: String(msgId),
+          audio_title: fileName,
+          b2_key_id: acc.keyId,
+          b2_app_key: acc.appKey,
+          b2_bucket: acc.bucket,
+        });
+        if (!gh.ok) {
+          await sendMsg(chatId, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
+        }
+        return;
+      }
+
       if (state.mode === "b2_wait_movie") {
         if (isAudioOnlyMedia(msg)) {
           return sendMsg(
             chatId,
-            "❌ <b>Idi Audio file!</b>\nMundhu <b>Movie (Video)</b> file forward chey. Download ayyaka extra audio add chese option vastundi."
+            "❌ <b>Idi Audio file!</b>\nMundhu <b>Movie (Video)</b> file forward chey. Direct audio upload cheyyalante <b>🎵 Upload Audio to B2</b> (/b2audio) vaadu."
           );
         }
 
