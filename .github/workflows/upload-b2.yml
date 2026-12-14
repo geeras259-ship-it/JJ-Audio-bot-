@@ -1,13 +1,13 @@
-name: Telegram to Backblaze B2 (Ultra-Fast HD + 480p Data Saver)
+name: Telegram to Backblaze B2 (Interactive Audio + HD + 480p)
 
 on:
   workflow_dispatch:
     inputs:
+      job_id:
+        required: true
       chat_id:
         required: true
       movie_msg_id:
-        required: true
-      audio_msg_ids:
         required: true
       movie_title:
         required: true
@@ -16,6 +16,8 @@ on:
       b2_app_key:
         required: true
       b2_bucket:
+        required: true
+      bot_base_url:
         required: true
       callback_url:
         required: false
@@ -50,18 +52,19 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           curl -s https://rclone.org/install.sh | sudo bash
 
-      - name: Download, Clean, Fast-Convert 480p & Ultra-Fast Upload to B2
+      - name: Download, Interactive Audio Select, Clean, 480p & Upload to B2
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
           SRC_CHAT_ID: ${{ inputs.chat_id }}
           MOVIE_MSG_ID: ${{ inputs.movie_msg_id }}
-          AUDIO_MSG_IDS: ${{ inputs.audio_msg_ids }}
           MOVIE_TITLE: ${{ inputs.movie_title }}
           B2_KEY_ID: ${{ inputs.b2_key_id }}
           B2_APP_KEY: ${{ inputs.b2_app_key }}
           B2_BUCKET: ${{ inputs.b2_bucket }}
+          BOT_BASE_URL: ${{ inputs.bot_base_url }}
           CALLBACK_URL: ${{ inputs.callback_url }}
         run: |
           python3 -u - <<'EOF'
@@ -73,14 +76,13 @@ jobs:
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
           BOT_TOKEN = os.environ["BOT_TOKEN"]
+          JOB_ID = os.environ["JOB_ID"].strip()
           SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
           MOVIE_MSG_ID = int(os.environ["MOVIE_MSG_ID"])
-          RAW_AUDIO_IDS = os.environ["AUDIO_MSG_IDS"].strip()
-          AUDIO_MSG_IDS = [] if RAW_AUDIO_IDS == "none" else [int(x.strip()) for x in RAW_AUDIO_IDS.split(",") if x.strip()]
-
           B2_KEY_ID = os.environ["B2_KEY_ID"].strip()
           B2_APP_KEY = os.environ["B2_APP_KEY"].strip()
           B2_BUCKET = os.environ["B2_BUCKET"].strip()
+          BOT_BASE_URL = os.environ["BOT_BASE_URL"].strip().rstrip("/")
 
           def log(msg):
               print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -152,15 +154,22 @@ jobs:
               parts = [p for p in [codec, ch_str] if p]
               return " ".join(parts)
 
+          def post_json(url, payload):
+              data = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def get_json(url):
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
           async def run_ffmpeg_with_progress(cmd, total_dur_sec, title_label, status_msg, stall_timeout=240):
               log(f"Starting FFmpeg: {title_label}")
               full_cmd = [cmd[0], "-progress", "pipe:1", "-nostats"] + cmd[1:]
               proc = await asyncio.create_subprocess_exec(
-                  *full_cmd,
-                  stdout=asyncio.subprocess.PIPE,
-                  stderr=asyncio.subprocess.PIPE
+                  *full_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
               )
-
               stderr_tail = deque(maxlen=15)
 
               async def drain_stderr():
@@ -176,7 +185,6 @@ jobs:
               cur_sec = 0.0
               speed_str = "..."
               last_edit = 0.0
-              last_pct_logged = -5
 
               try:
                   while True:
@@ -185,12 +193,10 @@ jobs:
                       except asyncio.TimeoutError:
                           proc.kill()
                           await proc.wait()
-                          pct_now = int(min(99, (cur_sec / total_dur_sec) * 100)) if total_dur_sec > 0 else 0
-                          raise RuntimeError(f"{title_label} stuck at {pct_now}% (no progress for {stall_timeout}s)")
+                          raise RuntimeError(f"{title_label} stuck (no progress for {stall_timeout}s)")
 
                       if not line:
                           break
-
                       txt = line.decode("utf-8", errors="ignore").strip()
                       if txt.startswith("out_time_us="):
                           val = txt.split("=", 1)[1].strip()
@@ -201,9 +207,6 @@ jobs:
                       elif txt.startswith("progress="):
                           pct = int(min(100, (cur_sec / total_dur_sec) * 100)) if total_dur_sec > 0 else 0
                           now = time.time()
-                          if pct >= last_pct_logged + 5 or txt == "progress=end":
-                              last_pct_logged = pct
-                              log(f"{title_label}: {pct}% ({fmt_dur(cur_sec)} / {fmt_dur(total_dur_sec)}) • speed={speed_str}")
                           if now - last_edit >= 5 or txt == "progress=end":
                               last_edit = now
                               filled = pct // 10
@@ -223,20 +226,14 @@ jobs:
               rc = await proc.wait()
               if rc != 0:
                   err_summary = " | ".join(list(stderr_tail)[-4:])
-                  log(f"FFmpeg ERROR (code {rc}): {err_summary}")
                   raise RuntimeError(f"FFmpeg failed (code {rc}): {err_summary[:350]}")
-              log(f"Completed FFmpeg: {title_label}")
 
           async def upload_with_rclone(local_path, file_name, label, status_msg, stall_timeout=180):
               total_bytes = os.path.getsize(local_path)
               size_gb = round(total_bytes / (1024 ** 3), 2)
-              log(f"Uploading {label}: {file_name} ({size_gb} GB)")
-
               await status_msg.edit(
                   f"🚀 **Ultra-Fast Uploading {label} to B2...**\n"
-                  f"🎬 `{file_name}`\n"
-                  f"🪣 Bucket: `{B2_BUCKET}`\n"
-                  f"📦 Size: `{size_gb} GB`"
+                  f"🎬 `{file_name}`\n🪣 Bucket: `{B2_BUCKET}`\n📦 Size: `{size_gb} GB`"
               )
 
               env = os.environ.copy()
@@ -246,24 +243,14 @@ jobs:
 
               cmd = [
                   "rclone", "copyto", local_path, f"b2:{B2_BUCKET}/{file_name}",
-                  "--b2-chunk-size", "64M",
-                  "--b2-upload-cutoff", "64M",
-                  "--transfers", "16",
-                  "--stats", "3s",
-                  "--stats-one-line",
-                  "-v"
+                  "--b2-chunk-size", "64M", "--b2-upload-cutoff", "64M",
+                  "--transfers", "16", "--stats", "3s", "--stats-one-line", "-v"
               ]
-
               proc = await asyncio.create_subprocess_exec(
-                  *cmd,
-                  stdout=asyncio.subprocess.PIPE,
-                  stderr=asyncio.subprocess.PIPE,
-                  env=env
+                  *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
               )
-
               err_tail = deque(maxlen=10)
               last_edit = 0.0
-              last_pct = 0
 
               while True:
                   try:
@@ -271,7 +258,7 @@ jobs:
                   except asyncio.TimeoutError:
                       proc.kill()
                       await proc.wait()
-                      raise RuntimeError(f"B2 upload stuck at {last_pct}% (no progress for {stall_timeout}s)")
+                      raise RuntimeError(f"B2 upload stuck for {stall_timeout}s")
 
                   if not line:
                       break
@@ -283,37 +270,30 @@ jobs:
                   if m and (now - last_edit >= 4):
                       last_edit = now
                       pct = int(m.group(1))
-                      last_pct = pct
                       speed = m.group(2)
-                      log(f"Upload {label}: {pct}% ({speed})")
                       filled = pct // 10
                       bar = "█" * filled + "░" * (10 - filled)
                       try:
                           await status_msg.edit(
                               f"🚀 **Uploading {label} to B2...**\n"
-                              f"🎬 `{file_name}`\n"
-                              f"🪣 Bucket: `{B2_BUCKET}`\n\n"
-                              f"`[{bar}]` **{pct}%**\n"
-                              f"📦 Size: `{size_gb} GB` • ⚡ `{speed}`"
+                              f"🎬 `{file_name}`\n🪣 Bucket: `{B2_BUCKET}`\n\n"
+                              f"`[{bar}]` **{pct}%**\n📦 Size: `{size_gb} GB` • ⚡ `{speed}`"
                           )
                       except Exception:
                           pass
 
               rc = await proc.wait()
               if rc != 0:
-                  err_summary = " | ".join(list(err_tail)[-3:])
-                  raise RuntimeError(f"rclone upload failed (code {rc}): {err_summary[:300]}")
-              log(f"Uploaded {label} successfully.")
+                  raise RuntimeError(f"rclone upload failed: {' | '.join(list(err_tail)[-3:])[:300]}")
               return size_gb
 
           async def main():
               t0 = time.time()
               os.makedirs("work", exist_ok=True)
               client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
-              mode_txt = f"Mux ({len(AUDIO_MSG_IDS)} audio) + 480p + B2" if AUDIO_MSG_IDS else "HD + 480p Data Saver + B2"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"⚡ **Workflow Started ({mode_txt})**\n🎬 `{CLEAN_TITLE}`\n\n⏳ Connecting to Telegram..."
+                  f"⚡ **Downloading Movie...**\n🎬 `{CLEAN_TITLE}`"
               )
 
               try:
@@ -323,49 +303,91 @@ jobs:
                       await status_msg.edit("❌ Movie file dorakaledu.")
                       return
 
-                  file_size = getattr(movie_msg.file, "size", 0) or 0
-                  if file_size > 4 * 1024 * 1024 * 1024:
-                      gb = round(file_size / (1024 ** 3), 2)
-                      await status_msg.edit(f"❌ File too large ({gb} GB). Max 4 GB matrame.")
-                      return
-
-                  log(f"Downloading movie: {CLEAN_TITLE} ({round(file_size / (1024**2), 1)} MB)")
-                  await status_msg.edit(f"⬇️ **Downloading Movie...**\n🎬 `{CLEAN_TITLE}`")
                   movie_file = await asyncio.wait_for(
                       fast_download(client, movie_msg, reply=status_msg, download_folder="work/"),
                       timeout=900
                   )
-                  log(f"Movie downloaded: {movie_file}")
 
                   movie_probe = probe_file(movie_file)
                   total_duration = get_duration_sec(movie_probe)
                   movie_streams = movie_probe.get("streams", [])
+                  video_streams = [s for s in movie_streams if s.get("codec_type") == "video"]
+                  if not video_streams:
+                      await status_msg.edit("❌ Ee file lo video track ledu! Valid movie file forward chey.")
+                      return
+
+                  orig_audios = [s for s in movie_streams if s.get("codec_type") == "audio"]
                   sub_streams = [s for s in movie_streams if s.get("codec_type") == "subtitle"]
 
-                  # 2. Download Custom Audios (if any)
-                  custom_audios = []
-                  if AUDIO_MSG_IDS:
-                      for idx, a_id in enumerate(AUDIO_MSG_IDS, start=1):
-                          a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
-                          if not a_msg or not a_msg.media:
-                              continue
-                          log(f"Downloading custom audio {idx}/{len(AUDIO_MSG_IDS)}")
-                          await status_msg.edit(f"⬇️ **Downloading Audio ({idx}/{len(AUDIO_MSG_IDS)})...**")
-                          a_path = await asyncio.wait_for(
-                              fast_download(client, a_msg, reply=status_msg, download_folder="work/"),
-                              timeout=600
-                          )
-                          a_probe = probe_file(a_path)
-                          a_st = next((s for s in a_probe.get("streams", []) if s.get("codec_type") == "audio"), {})
-                          hint = f"{os.path.basename(a_path)} {a_msg.text or ''}"
-                          iso, lang_name = detect_lang_from_text(hint)
+                  # 2. Scan Original Audio Tracks & Send to Bot for Interactive Selection
+                  title_langs = [LANG_MAP[m.lower()] for m in LANG_REGEX.findall(CLEAN_TITLE) if m.lower() in LANG_MAP]
+                  scanned_tracks = []
+                  for i, st in enumerate(orig_audios):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      if code in LANG_MAP:
+                          iso, lang_name = LANG_MAP[code]
+                      else:
+                          iso, lang_name = detect_lang_from_text(tags.get("title") or "")
                           if iso == "und":
-                              code = (a_st.get("tags", {}).get("language") or "").lower()
-                              iso, lang_name = LANG_MAP.get(code, ("und", f"Track {idx}"))
-                          desc = format_audio_desc(a_st)
-                          custom_audios.append((a_path, iso, lang_name, desc))
+                              iso, lang_name = title_langs[i] if i < len(title_langs) else ("und", f"Track {i+1}")
+                      scanned_tracks.append({
+                          "index": i, "iso": iso, "lang": lang_name, "desc": format_audio_desc(st)
+                      })
 
-                  # 3. Clean Metadata & Remux Main HD File
+                  await status_msg.edit(
+                      f"🎧 **Audio Tracks Scanned ({len(scanned_tracks)})!**\n"
+                      f"👇 Kindha vachina menu lo tracks select/remove chesi **Confirm** click chey..."
+                  )
+
+                  post_json(f"{BOT_BASE_URL}/track-select/{BOT_TOKEN}", {
+                      "job_id": JOB_ID,
+                      "chat_id": SRC_CHAT_ID,
+                      "movie_title": CLEAN_TITLE,
+                      "tracks": scanned_tracks
+                  })
+
+                  # 3. Wait for User Confirmation (polls every 3s, up to 15 mins)
+                  decision = None
+                  wait_start = time.time()
+                  while time.time() - wait_start < 900:
+                      await asyncio.sleep(3)
+                      try:
+                          res = get_json(f"{BOT_BASE_URL}/job-decision/{BOT_TOKEN}/{JOB_ID}")
+                          if res.get("status") in ("confirmed", "cancelled"):
+                              decision = res
+                              break
+                      except Exception:
+                          pass
+
+                  if not decision or decision.get("status") == "cancelled":
+                      await status_msg.edit("🛑 **Job Cancelled / Timed out.**")
+                      return
+
+                  keep_indices = decision.get("keep_indices", [])
+                  extra_audio_ids = [int(x) for x in decision.get("extra_audio_ids", [])]
+
+                  # 4. Download Extra Audios (if user added any)
+                  custom_audios = []
+                  for idx, a_id in enumerate(extra_audio_ids, start=1):
+                      a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
+                      if not a_msg or not a_msg.media:
+                          continue
+                      await status_msg.edit(f"⬇️ **Downloading Extra Audio ({idx}/{len(extra_audio_ids)})...**")
+                      a_path = await asyncio.wait_for(
+                          fast_download(client, a_msg, reply=status_msg, download_folder="work/"),
+                          timeout=600
+                      )
+                      a_probe = probe_file(a_path)
+                      a_st = next((s for s in a_probe.get("streams", []) if s.get("codec_type") == "audio"), {})
+                      hint = f"{os.path.basename(a_path)} {a_msg.text or ''}"
+                      iso, lang_name = detect_lang_from_text(hint)
+                      if iso == "und":
+                          code = (a_st.get("tags", {}).get("language") or "").lower()
+                          iso, lang_name = LANG_MAP.get(code, ("und", f"Extra Audio {idx}"))
+                      custom_audios.append((a_path, iso, lang_name, format_audio_desc(a_st)))
+
+                  # 5. Remux Kept Original Tracks + Extra Audios into One Clean Movie
                   out_name = f"{SAFE_FILE_TITLE}.mkv"
                   out_mkv = f"work/{out_name}"
 
@@ -374,26 +396,17 @@ jobs:
                       cmd += ["-i", a_path]
 
                   cmd += ["-map", "0:v:0"]
+                  final_audio_meta = []
 
-                  audio_meta = []
-                  if custom_audios:
-                      for i, (_, iso, lang_name, desc) in enumerate(custom_audios):
-                          cmd += ["-map", f"{i+1}:a:0"]
-                          audio_meta.append((iso, lang_name, desc))
-                  else:
-                      orig_audios = [s for s in movie_streams if s.get("codec_type") == "audio"]
-                      title_langs = [LANG_MAP[m.lower()] for m in LANG_REGEX.findall(CLEAN_TITLE) if m.lower() in LANG_MAP]
-                      for i, st in enumerate(orig_audios):
-                          cmd += ["-map", f"0:a:{i}"]
-                          tags = st.get("tags", {}) or {}
-                          code = (tags.get("language") or "").lower()
-                          if code in LANG_MAP:
-                              iso, lang_name = LANG_MAP[code]
-                          else:
-                              iso, lang_name = detect_lang_from_text(tags.get("title") or "")
-                              if iso == "und":
-                                  iso, lang_name = title_langs[i] if i < len(title_langs) else ("und", f"Track {i+1}")
-                          audio_meta.append((iso, lang_name, format_audio_desc(st)))
+                  for idx in keep_indices:
+                      if 0 <= idx < len(scanned_tracks):
+                          tr = scanned_tracks[idx]
+                          cmd += ["-map", f"0:a:{idx}"]
+                          final_audio_meta.append((tr["iso"], tr["lang"], tr["desc"]))
+
+                  for i, (_, iso, lang_name, desc) in enumerate(custom_audios):
+                      cmd += ["-map", f"{i+1}:a:0"]
+                      final_audio_meta.append((iso, lang_name, desc))
 
                   cmd += ["-map", "0:s?"]
                   cmd += ["-map_metadata", "-1", "-c:v", "copy", "-c:a", "copy"]
@@ -404,7 +417,7 @@ jobs:
 
                   cmd += ["-metadata", f"title={CLEAN_TITLE}"]
 
-                  for i, (iso, lang_name, desc) in enumerate(audio_meta):
+                  for i, (iso, lang_name, desc) in enumerate(final_audio_meta):
                       track_label = f"{lang_name} ({desc})" if desc else lang_name
                       cmd += [
                           f"-metadata:s:a:{i}", f"language={iso}",
@@ -436,10 +449,10 @@ jobs:
                       if os.path.exists(a_path):
                           os.remove(a_path)
 
-                  # 4. Ultra-Fast Upload Main HD File to B2
+                  # 6. Upload Main HD
                   hd_size_gb = await upload_with_rclone(out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
 
-                  # 5. Fast Convert to Compact 480p Data Saver (Original Dolby Audio Kept)
+                  # 7. Convert 480p Data Saver
                   out_480_name = f"{SAFE_FILE_TITLE} - 480p DataSaver.mkv"
                   out_480_mkv = f"work/{out_480_name}"
 
@@ -450,10 +463,8 @@ jobs:
                       "-vf", "scale=-2:480",
                       "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
                       "-maxrate", "300k", "-bufsize", "600k",
-                      "-threads", "0",
-                      "-pix_fmt", "yuv420p",
-                      "-c:a", "copy",
-                      "-c:s", "copy",
+                      "-threads", "0", "-pix_fmt", "yuv420p",
+                      "-c:a", "copy", "-c:s", "copy",
                       out_480_mkv
                   ]
                   await run_ffmpeg_with_progress(
@@ -463,27 +474,24 @@ jobs:
                   if os.path.exists(out_mkv):
                       os.remove(out_mkv)
 
-                  # 6. Ultra-Fast Upload 480p Data Saver File to B2
+                  # 8. Upload 480p Data Saver
                   sd_size_gb = await upload_with_rclone(out_480_mkv, out_480_name, "File 2/2 (480p Data Saver)", status_msg)
 
                   if os.path.exists(out_480_mkv):
                       os.remove(out_480_mkv)
 
                   total_time = fmt_dur(time.time() - t0)
-                  log(f"ALL DONE in {total_time}")
                   await status_msg.edit(
                       f"✅ **Both Files Uploaded to B2 in {total_time}!**\n\n"
                       f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
                       f"📱 **Data Saver:** `{out_480_name}` ({sd_size_gb} GB)\n"
-                      f"🎧 **Audio Tracks:** `{len(audio_meta)}` (Original Dolby Kept)\n"
+                      f"🎧 **Final Audio Tracks:** `{len(final_audio_meta)}` (Clean & Merged)\n"
                       f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
-                      f"🪣 **Bucket:** `{B2_BUCKET}`\n\n"
-                      f"🔒 Temporary B2 keys cleared."
+                      f"🪣 **Bucket:** `{B2_BUCKET}`"
                   )
               except Exception as e:
-                  log(f"WORKFLOW ERROR: {e}")
                   try:
-                      await status_msg.edit(f"❌ **Workflow Failed / Stuck:**\n`{str(e)[:900]}`")
+                      await status_msg.edit(f"❌ **Workflow Failed:**\n`{str(e)[:900]}`")
                   except Exception:
                       pass
                   raise
