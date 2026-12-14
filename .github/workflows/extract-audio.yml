@@ -71,31 +71,25 @@ jobs:
               "udp://tracker.opentrackr.org:1337/announce",
               "udp://open.stealth.si:80/announce",
               "udp://tracker.torrent.eu.org:451/announce",
-              "udp://tracker.bittor.pw:1337/announce",
-              "udp://public.popcorn-tracker.org:6969/announce",
-              "udp://tracker.dler.org:6969/announce",
-              "udp://exodus.desync.com:6969/announce",
               "udp://open.demonii.com:1337/announce",
-              "udp://tracker.openbittorrent.com:6969/announce",
+              "udp://exodus.desync.com:6969/announce",
+              "udp://tracker.dler.org:6969/announce",
               "https://tracker.tamersunion.org:443/announce",
           ]
 
-          def fetch_live_trackers():
-              urls = [
-                  "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt",
-                  "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
-              ]
+          def fetch_best_trackers(limit=20):
+              url = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
               trackers = []
-              for url in urls:
-                  try:
-                      req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                      with urllib.request.urlopen(req, timeout=8) as resp:
-                          lines = resp.read().decode("utf-8", errors="ignore").splitlines()
-                          trackers = [ln.strip() for ln in lines if ln.strip() and "://" in ln]
-                          if trackers:
-                              break
-                  except Exception:
-                      continue
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                  with urllib.request.urlopen(req, timeout=8) as resp:
+                      lines = resp.read().decode("utf-8", errors="ignore").splitlines()
+                      trackers = [
+                          ln.strip() for ln in lines
+                          if ln.strip() and ln.strip().startswith(("udp://", "http://", "https://"))
+                      ]
+              except Exception:
+                  pass
               if not trackers:
                   trackers = FALLBACK_TRACKERS
               seen = set()
@@ -104,6 +98,8 @@ jobs:
                   if t not in seen:
                       seen.add(t)
                       unique.append(t)
+                  if len(unique) >= limit:
+                      break
               return ",".join(unique), len(unique)
 
           def clean_title(text):
@@ -216,9 +212,11 @@ jobs:
                   total_str = clean_unit(size_m.group(2))
                   pct = int(size_m.group(3))
                   bar = make_bar(pct)
+                  is_meta = total_str.endswith((" KB", "B")) and not total_str.endswith((" GB", " MB"))
+                  header = "🧲 **Fetching Magnet Metadata...**" if is_meta else "🧲 **Turbo Downloading Magnet...**"
                   eta_text = fmt_eta_str(eta_m.group(1)) if eta_m else "Calculating..."
                   return (
-                      f"🧲 **Turbo Downloading Magnet...**\n"
+                      f"{header}\n"
                       f"🎬 `{RAW_TITLE}`\n\n"
                       f"`{bar}` **{pct}%**\n"
                       f"📦 **Size:** `{done_str} / {total_str}`\n"
@@ -287,38 +285,31 @@ jobs:
               shutil.rmtree(dl_dir, ignore_errors=True)
               os.makedirs(dl_dir, exist_ok=True)
 
-              trackers_csv, tracker_count = fetch_live_trackers()
+              trackers_csv, tracker_count = fetch_best_trackers(limit=20)
 
               await safe_edit(
                   status_msg,
-                  f"🧲 **Turbo Magnet Mode ({tracker_count} Live Trackers)...**\n"
+                  f"🧲 **Turbo Magnet Mode ({tracker_count} Fast Trackers)...**\n"
                   f"🎬 `{RAW_TITLE}`\n\n"
                   f"`{make_bar(0)}` **0%**\n"
-                  f"⏳ Connecting to maximum peers..."
+                  f"⏳ Connecting to peers..."
               )
 
               cmd = [
                   "aria2c",
                   f"--dir={dl_dir}",
                   "--seed-time=0",
-                  "--bt-stop-timeout=300",
+                  "--bt-stop-timeout=600",
                   "--enable-dht=true",
-                  "--enable-dht6=true",
                   "--enable-peer-exchange=true",
-                  "--bt-enable-lpd=true",
-                  "--bt-max-peers=0",
-                  "--bt-request-peer-speed-limit=0",
-                  "--max-overall-download-limit=0",
-                  "--max-download-limit=0",
+                  "--bt-max-peers=120",
+                  "--bt-request-peer-speed-limit=50M",
                   "--max-connection-per-server=16",
-                  "--max-concurrent-downloads=16",
                   "--split=16",
                   "--min-split-size=1M",
-                  "--disk-cache=256M",
-                  "--bt-max-open-files=200",
-                  "--bt-tracker-connect-timeout=10",
-                  "--bt-tracker-timeout=10",
-                  "--check-certificate=false",
+                  "--disk-cache=128M",
+                  "--bt-tracker-connect-timeout=15",
+                  "--bt-tracker-timeout=15",
                   "--file-allocation=none",
                   "--summary-interval=5",
                   "--console-log-level=notice",
