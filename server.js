@@ -64,6 +64,30 @@ function extractMagnetInfo(raw = "") {
   return { magnetLink, title };
 }
 
+function extractDirectUrlInfo(raw = "") {
+  const m = String(raw).match(/(https?:\/\/[^\s]+)/i);
+  if (!m) return null;
+  const directUrl = m[1].trim();
+  let title = "";
+  const firstLine = String(raw)
+    .replace(directUrl, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (firstLine) {
+    title = firstLine;
+  } else {
+    try {
+      const urlObj = new URL(directUrl);
+      const base = decodeURIComponent(urlObj.pathname.split("/").pop() || "").replace(/\.[^/.]+$/, "");
+      if (base && !["download", "file", "video", "stream", "index"].includes(base.toLowerCase())) {
+        title = base;
+      }
+    } catch (_) {}
+  }
+  return { directUrl, title: title || "Direct Link Movie" };
+}
+
 // --- AES-256-GCM Encryption ---
 function getEncKey() {
   return crypto.createHash("sha256").update(BOT_TOKEN || "default_secret").digest();
@@ -465,7 +489,7 @@ async function processQueue() {
 const MAIN_MENU_TEXT =
   "🎬 <b>JJ Audio & Smart B2 Bot Ready!</b>\n\nKindha unna option select chey:";
 const MAIN_MENU_BTN = [
-  [{ text: "🎧 Extract Audio (File / Magnet)", callback_data: "mode_extract" }],
+  [{ text: "🎧 Extract Audio (File / Magnet / Link)", callback_data: "mode_extract" }],
   [{ text: "☁️ Upload Movie to B2 (Auto-Route)", callback_data: "mode_b2" }],
   [{ text: "🎵 Upload Audio to B2 (Direct)", callback_data: "mode_b2_audio" }],
   [
@@ -479,7 +503,7 @@ const MAIN_MENU_BTN = [
 ];
 
 const EXTRACT_PROMPT_TEXT =
-  "🎧 <b>Audio Extract Mode ON!</b>\nIppudu <b>Movie File</b> forward chey leda <b>Magnet Link</b> (<code>magnet:?...</code>) pampu.";
+  "🎧 <b>Audio Extract Mode ON!</b>\nIppudu <b>Movie File</b> forward chey leda <b>Magnet Link</b> (<code>magnet:?...</code>) leda <b>Direct Download Link</b> (<code>https://...</code>) pampu.";
 
 const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "cancel_extract" }]];
 
@@ -578,7 +602,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
 
       // --- Cancel Extract Workflow Only ---
       if (data === "cancel_extract") {
-        await editMsg(chatId, msgId, "⏳ <b>Cancelling Audio/Magnet Extraction...</b>");
+        await editMsg(chatId, msgId, "⏳ <b>Cancelling Extraction...</b>");
         const stopped = await cancelWorkflowRuns(EXTRACT_WORKFLOW);
         if (userState.get(chatId)?.mode === "extract") userState.delete(chatId);
         await deleteMsg(chatId, msgId).catch(() => {});
@@ -1050,6 +1074,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           message_id: String(msgId),
           movie_title: movieTitle,
           magnet_link: "",
+          direct_url: "",
         });
         if (!gh.ok) {
           await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
@@ -1103,14 +1128,15 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
     }
 
-    // --- Magnet Link Handling (Text or Photo Caption) ---
-    const magnetInfo = extractMagnetInfo(msg.text || msg.caption || "");
+    // --- Magnet Link Handling (Check BEFORE Direct URL so tracker http links don't clash) ---
+    const rawBody = msg.text || msg.caption || "";
+    const magnetInfo = extractMagnetInfo(rawBody);
     if (magnetInfo) {
       if (state?.mode === "extract") {
         await updateOrSend(
           chatId,
           state,
-          `🧲 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}`,
+          `🚀 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
@@ -1118,6 +1144,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           message_id: "",
           movie_title: magnetInfo.title,
           magnet_link: magnetInfo.magnetLink,
+          direct_url: "",
         });
         if (!gh.ok) {
           await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
@@ -1130,6 +1157,39 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return sendMsg(
           chatId,
           "⚠️ Magnet link extract cheyyalante mundhu <b>🎧 Extract Audio</b> (/extract) select chey:",
+          MAIN_MENU_BTN
+        );
+      }
+    }
+
+    // --- Direct HTTP/HTTPS Download Link Handling ---
+    const directInfo = extractDirectUrlInfo(rawBody);
+    if (directInfo) {
+      if (state?.mode === "extract") {
+        await updateOrSend(
+          chatId,
+          state,
+          `⚡ <b>16x Direct Link Audio Extraction started...</b>\n🎬 ${esc(directInfo.title)}`,
+          CANCEL_EXTRACT_BTN
+        );
+        const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
+          chat_id: String(chatId),
+          message_id: "",
+          movie_title: directInfo.title,
+          magnet_link: "",
+          direct_url: directInfo.directUrl,
+        });
+        if (!gh.ok) {
+          await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
+        }
+        userState.delete(chatId);
+        return;
+      }
+
+      if (!state) {
+        return sendMsg(
+          chatId,
+          "⚠️ Direct link extract cheyyalante mundhu <b>🎧 Extract Audio</b> (/extract) select chey:",
           MAIN_MENU_BTN
         );
       }
