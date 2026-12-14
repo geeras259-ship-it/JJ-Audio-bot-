@@ -44,6 +44,26 @@ function isAudioOnlyMedia(msg) {
   return false;
 }
 
+function extractMagnetInfo(raw = "") {
+  const m = String(raw).match(/(magnet:\?[^\s]+)/i);
+  if (!m) return null;
+  const magnetLink = m[1].trim();
+  let title = "";
+  try {
+    const dnMatch = magnetLink.match(/[?&]dn=([^&]+)/i);
+    if (dnMatch) title = decodeURIComponent(dnMatch[1].replace(/\+/g, " ")).trim();
+  } catch (_) {}
+  if (!title) {
+    const firstLine = String(raw)
+      .replace(magnetLink, "")
+      .split("\n")
+      .map((l) => l.trim())
+      .find(Boolean);
+    title = firstLine || "Magnet Movie";
+  }
+  return { magnetLink, title };
+}
+
 // --- AES-256-GCM Encryption ---
 function getEncKey() {
   return crypto.createHash("sha256").update(BOT_TOKEN || "default_secret").digest();
@@ -421,7 +441,7 @@ async function processQueue() {
 const MAIN_MENU_TEXT =
   "🎬 <b>JJ Audio & Smart B2 Bot Ready!</b>\n\nKindha unna option select chey:";
 const MAIN_MENU_BTN = [
-  [{ text: "🎧 Extract Audio", callback_data: "mode_extract" }],
+  [{ text: "🎧 Extract Audio (File / Magnet)", callback_data: "mode_extract" }],
   [{ text: "☁️ Upload Movie to B2 (Auto-Route)", callback_data: "mode_b2" }],
   [{ text: "🎵 Upload Audio to B2 (Direct)", callback_data: "mode_b2_audio" }],
   [
@@ -433,6 +453,9 @@ const MAIN_MENU_BTN = [
     { text: "🗑 Manage B2", callback_data: "manage_b2" },
   ],
 ];
+
+const EXTRACT_PROMPT_TEXT =
+  "🎧 <b>Audio Extract Mode ON!</b>\nIppudu <b>Movie File</b> forward chey leda <b>Magnet Link</b> (<code>magnet:?...</code>) pampu.";
 
 const ADD_B2_STEP1_TEXT =
   "➕ <b>Add New Backblaze B2 Account (Step 1/3)</b>\n\n" +
@@ -729,7 +752,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
+          EXTRACT_PROMPT_TEXT,
           [[{ text: "⬅️ Back", callback_data: "cancel" }]]
         );
       }
@@ -811,7 +834,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (text === "/extract") {
       const sent = await sendMsg(
         chatId,
-        "🎧 <b>Audio Extract Mode ON!</b>\nIppudu movie file forward chey.",
+        EXTRACT_PROMPT_TEXT,
         [[{ text: "⬅️ Back", callback_data: "cancel" }]]
       );
       userState.set(chatId, { mode: "extract", promptMsgId: sent?.result?.message_id });
@@ -982,6 +1005,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           chat_id: String(chatId),
           message_id: String(msgId),
           movie_title: movieTitle,
+          magnet_link: "",
         });
         if (!gh.ok) {
           await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
@@ -1032,6 +1056,37 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         );
         processQueue();
         return;
+      }
+    }
+
+    // --- Magnet Link Handling (Text or Photo Caption) ---
+    const magnetInfo = extractMagnetInfo(msg.text || msg.caption || "");
+    if (magnetInfo) {
+      if (state?.mode === "extract") {
+        await updateOrSend(
+          chatId,
+          state,
+          `🧲 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}`
+        );
+        const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
+          chat_id: String(chatId),
+          message_id: "",
+          movie_title: magnetInfo.title,
+          magnet_link: magnetInfo.magnetLink,
+        });
+        if (!gh.ok) {
+          await updateOrSend(chatId, state, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
+        }
+        userState.delete(chatId);
+        return;
+      }
+
+      if (!state) {
+        return sendMsg(
+          chatId,
+          "⚠️ Magnet link extract cheyyalante mundhu <b>🎧 Extract Audio</b> (/extract) select chey:",
+          MAIN_MENU_BTN
+        );
       }
     }
   } catch (err) {
