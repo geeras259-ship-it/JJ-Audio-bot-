@@ -251,6 +251,30 @@ async function triggerWorkflow(workflowFile, inputs) {
   return { ok: true };
 }
 
+async function cancelWorkflowRuns(workflowFile) {
+  let cancelledCount = 0;
+  const headers = {
+    Authorization: `Bearer ${GITHUB_TOKEN}`,
+    Accept: "application/vnd.github+json",
+  };
+  for (const status of ["in_progress", "queued"]) {
+    const res = await fetch(
+      `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${workflowFile}/runs?status=${status}`,
+      { headers }
+    );
+    if (!res.ok) continue;
+    const data = await res.json();
+    for (const run of data.workflow_runs || []) {
+      const cRes = await fetch(
+        `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs/${run.id}/cancel`,
+        { method: "POST", headers }
+      );
+      if (cRes.ok || cRes.status === 202) cancelledCount++;
+    }
+  }
+  return cancelledCount;
+}
+
 async function cancelRunningWorkflows() {
   let cancelledCount = 0;
   const headers = {
@@ -457,6 +481,8 @@ const MAIN_MENU_BTN = [
 const EXTRACT_PROMPT_TEXT =
   "🎧 <b>Audio Extract Mode ON!</b>\nIppudu <b>Movie File</b> forward chey leda <b>Magnet Link</b> (<code>magnet:?...</code>) pampu.";
 
+const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "cancel_extract" }]];
+
 const ADD_B2_STEP1_TEXT =
   "➕ <b>Add New Backblaze B2 Account (Step 1/3)</b>\n\n" +
   "1️⃣ Mundhu nee <b>Key ID</b> pampu:\n" +
@@ -549,6 +575,19 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       await answerCallback(cb.id);
+
+      // --- Cancel Extract Workflow Only ---
+      if (data === "cancel_extract") {
+        await editMsg(chatId, msgId, "⏳ <b>Cancelling Audio/Magnet Extraction...</b>");
+        const stopped = await cancelWorkflowRuns(EXTRACT_WORKFLOW);
+        if (userState.get(chatId)?.mode === "extract") userState.delete(chatId);
+        await deleteMsg(chatId, msgId).catch(() => {});
+        return sendMsg(
+          chatId,
+          `🛑 <b>Extraction Cancelled!</b>\n• Stopped GitHub Job(s): <b>${stopped}</b>\n\n` + MAIN_MENU_TEXT,
+          MAIN_MENU_BTN
+        );
+      }
 
       // --- Interactive Audio Track Manager Callbacks ---
       if (data.startsWith("ask_rm_tr_")) {
@@ -1000,7 +1039,12 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (state.mode === "extract") {
-        await updateOrSend(chatId, state, `⏳ <b>Audio Extraction started...</b>\n🎬 ${esc(movieTitle)}`);
+        await updateOrSend(
+          chatId,
+          state,
+          `⏳ <b>Audio Extraction started...</b>\n🎬 ${esc(movieTitle)}`,
+          CANCEL_EXTRACT_BTN
+        );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
           chat_id: String(chatId),
           message_id: String(msgId),
@@ -1066,7 +1110,8 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         await updateOrSend(
           chatId,
           state,
-          `🧲 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}`
+          `🧲 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}`,
+          CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
           chat_id: String(chatId),
