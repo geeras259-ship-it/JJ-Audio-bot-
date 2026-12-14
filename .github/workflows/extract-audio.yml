@@ -17,6 +17,9 @@ on:
       direct_url:
         required: false
         default: ""
+      audio_filter:
+        required: false
+        default: "all"
 
 jobs:
   extract-and-upload:
@@ -40,7 +43,7 @@ jobs:
       - name: Install FFmpeg & aria2
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
 
-      - name: Ultra-Speed Download (Direct URL / Libtorrent / Telegram), Extract & Upload
+      - name: Ultra-Speed Download, Filter, Extract & 4x Parallel Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -52,14 +55,22 @@ jobs:
           MOVIE_TITLE: ${{ inputs.movie_title }}
           MAGNET_LINK: ${{ inputs.magnet_link }}
           DIRECT_URL: ${{ inputs.direct_url }}
+          AUDIO_FILTER: ${{ inputs.audio_filter }}
         run: |
           python3 -u - <<'EOF'
-          import os, json, re, time, random, shutil, asyncio, subprocess, urllib.parse, urllib.request
+          import os, json, re, time, random, shutil, asyncio, mimetypes, subprocess, urllib.parse, urllib.request
           import libtorrent as lt
           from telethon import TelegramClient, Button
           from telethon.sessions import StringSession
           from telethon.errors import FloodWaitError, RpcCallFailError
-          from telethon.tl.types import DocumentAttributeAudio
+          from telethon.tl.functions.upload import SaveBigFilePartRequest
+          from telethon.tl.types import DocumentAttributeAudio, DocumentAttributeFilename, InputFileBig
+
+          mimetypes.add_type("audio/eac3", ".eac3")
+          mimetypes.add_type("audio/ac3", ".ac3")
+          mimetypes.add_type("audio/mp4", ".m4a")
+          mimetypes.add_type("audio/x-matroska", ".mka")
+          mimetypes.add_type("audio/vnd.dts", ".dts")
 
           API_ID = int(os.environ["TG_API_ID"])
           API_HASH = os.environ["TG_API_HASH"]
@@ -70,8 +81,18 @@ jobs:
           SRC_MSG_ID = int(os.environ.get("SRC_MSG_ID") or 0)
           MAGNET_LINK = os.environ.get("MAGNET_LINK", "").strip()
           DIRECT_URL = os.environ.get("DIRECT_URL", "").strip()
+          AUDIO_FILTER = (os.environ.get("AUDIO_FILTER") or "all").strip().lower()
 
           CANCEL_BTN = [[Button.inline("🛑 Cancel Extract", b"cancel_extract")]]
+
+          FILTER_LABELS = {
+              "all": "All Tracks",
+              "dolby": "Only Dolby 5.1",
+              "telugu": "Only Telugu",
+              "tel_dolby": "Only Telugu (Dolby)",
+              "south_hin": "Tel + Tam + Hin",
+              "south_hin_dolby": "Tel + Tam + Hin (Dolby)",
+          }
 
           FALLBACK_TRACKERS = [
               "udp://tracker.opentrackr.org:1337/announce",
@@ -160,7 +181,9 @@ jobs:
           CODEC_EXT = {
               "aac": "m4a", "ac3": "ac3", "eac3": "eac3",
               "dts": "dts", "opus": "opus", "flac": "flac", "mp3": "mp3",
+              "truehd": "thd",
           }
+          DOLBY_CODECS = {"eac3", "ac3", "dts", "truehd", "mlp"}
           TITLE_LANG_PATTERN = re.compile(
               r'\b(Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng)\b', re.I
           )
@@ -181,6 +204,31 @@ jobs:
                   if full not in found:
                       found.append(full)
               return found
+
+          def apply_audio_filter(all_tracks, filter_key):
+              if filter_key == "all" or not filter_key:
+                  return all_tracks, False
+
+              if filter_key == "dolby":
+                  picked = [t for t in all_tracks if t["is_dolby"]]
+              elif filter_key == "telugu":
+                  picked = [t for t in all_tracks if t["lang"] == "Telugu"]
+              elif filter_key == "tel_dolby":
+                  picked = [t for t in all_tracks if t["lang"] == "Telugu" and t["is_dolby"]]
+                  if not picked:
+                      picked = [t for t in all_tracks if t["lang"] == "Telugu"]
+              elif filter_key == "south_hin":
+                  picked = [t for t in all_tracks if t["lang"] in ("Telugu", "Tamil", "Hindi")]
+              elif filter_key == "south_hin_dolby":
+                  picked = [t for t in all_tracks if t["lang"] in ("Telugu", "Tamil", "Hindi") and t["is_dolby"]]
+                  if not picked:
+                      picked = [t for t in all_tracks if t["lang"] in ("Telugu", "Tamil", "Hindi")]
+              else:
+                  picked = all_tracks
+
+              if not picked:
+                  return all_tracks, True  # Fallback to all so download isn't wasted
+              return picked, False
 
           def make_bar(pct, length=12):
               pct = max(0.0, min(100.0, float(pct)))
@@ -305,6 +353,145 @@ jobs:
                           f"⚠️ Telegram glitch (Attempt {attempt+1}/{tries}), 15s lo retry chestunna..."
                       )
                       await asyncio.sleep(15)
+
+          # --- 4x Parallel Fast Uploader (Same DC Auth Key, Zero Login Spam) ---
+          async def create_upload_workers(live_session, count=4):
+              workers = []
+              for i in range(count):
+                  if i > 0:
+                      await asyncio.sleep(0.35)
+                  try:
+                      w = TelegramClient(
+                          StringSession(live_session),
+                          API_ID,
+                          API_HASH,
+                          request_retries=6,
+                          connection_retries=6,
+                          retry_delay=2,
+                      )
+                      await w.connect()
+                      workers.append(w)
+                  except Exception as e:
+                      print(f"Upload worker {i+1} skipped: {e}", flush=True)
+              return workers
+
+          async def parallel_upload_big(workers, file_path, file_name, status_msg, label, loop):
+              file_size = os.path.getsize(file_path)
+              if file_size <= 10 * 1024 * 1024 or not workers:
+                  return None
+
+              part_size = 512 * 1024  # 512 KB (Telegram max chunk size)
+              total_parts = (file_size + part_size - 1) // part_size
+              file_id = random.randint(1, 2**62)
+
+              queue = asyncio.Queue()
+              for part_idx in range(total_parts):
+                  queue.put_nowait(part_idx)
+
+              done_bytes = 0
+              t_start = time.time()
+              last_edit = 0.0
+              fd = os.open(file_path, os.O_RDONLY)
+
+              try:
+                  async def worker_task(w):
+                      nonlocal done_bytes, last_edit
+                      while not queue.empty():
+                          try:
+                              part_idx = queue.get_nowait()
+                          except asyncio.QueueEmpty:
+                              break
+
+                          chunk = os.pread(fd, part_size, part_idx * part_size)
+                          for attempt in range(4):
+                              try:
+                                  ok = await w(
+                                      SaveBigFilePartRequest(
+                                          file_id=file_id,
+                                          file_part=part_idx,
+                                          file_total_parts=total_parts,
+                                          bytes=chunk,
+                                      )
+                                  )
+                                  if not ok:
+                                      raise RuntimeError(f"Part {part_idx} rejected")
+                                  break
+                              except FloodWaitError as fw:
+                                  if fw.seconds > 60:
+                                      raise
+                                  await asyncio.sleep(fw.seconds + 2)
+                              except Exception:
+                                  if attempt == 3:
+                                      raise
+                                  await asyncio.sleep(2 * (attempt + 1))
+
+                          done_bytes += len(chunk)
+                          now = time.time()
+                          if now - last_edit >= 4 or done_bytes >= file_size:
+                              last_edit = now
+                              elapsed = max(0.1, now - t_start)
+                              speed_bps = done_bytes / elapsed
+                              pct = min(100.0, (done_bytes / file_size) * 100.0)
+                              rem_sec = (file_size - done_bytes) / speed_bps if (speed_bps > 0 and done_bytes < file_size) else 0
+                              eta_text = "Finalizing..." if done_bytes >= file_size else fmt_eta_sec(rem_sec)
+                              txt = (
+                                  f"{label} ⚡ ({len(workers)}x)\n\n"
+                                  f"`{make_bar(pct)}` **{pct:.1f}%**\n"
+                                  f"📦 **Size:** `{fmt_bytes(done_bytes)} / {fmt_bytes(file_size)}`\n"
+                                  f"⚡ **Speed:** `{fmt_bytes(speed_bps)}/s`\n"
+                                  f"⏱ **Left:** `{eta_text}`"
+                              )
+                              loop.create_task(safe_edit(status_msg, txt))
+
+                  await asyncio.gather(*(worker_task(w) for w in workers))
+                  return InputFileBig(id=file_id, parts=total_parts, name=file_name)
+              finally:
+                  os.close(fd)
+
+          async def smart_send_audio(client, workers, tr, caption, label, dur_sec, status_msg, loop):
+              file_path = tr["path"]
+              file_name = os.path.basename(file_path)
+              attrs = [
+                  DocumentAttributeAudio(
+                      duration=int(dur_sec),
+                      title=f"{RAW_TITLE} - {tr['lang']}",
+                      performer=tr["desc"],
+                  ),
+                  DocumentAttributeFilename(file_name=file_name),
+              ]
+
+              if workers and os.path.getsize(file_path) > 10 * 1024 * 1024:
+                  try:
+                      input_file = await parallel_upload_big(
+                          workers, file_path, file_name, status_msg, label, loop
+                      )
+                      if input_file:
+                          return await with_retry(
+                              lambda: client.send_file(
+                                  TARGET_CHAT_ID,
+                                  input_file,
+                                  caption=caption,
+                                  attributes=attrs,
+                              ),
+                              status_msg,
+                          )
+                  except Exception as e:
+                      print(f"4x Parallel Upload fallback ({type(e).__name__}: {e})", flush=True)
+                      await safe_edit(
+                          status_msg,
+                          f"{label}\n⚠️ 4x upload glitch — switching to standard upload..."
+                      )
+
+              return await with_retry(
+                  lambda: client.send_file(
+                      TARGET_CHAT_ID,
+                      file_path,
+                      caption=caption,
+                      attributes=attrs,
+                      progress_callback=make_progress(status_msg, label, loop),
+                  ),
+                  status_msg,
+              )
 
           async def download_direct_url(url, status_msg):
               dl_dir = os.path.abspath("direct_dl")
@@ -565,6 +752,8 @@ jobs:
                   retry_delay=5,
               )
               await client.start(bot_token=BOT_TOKEN)
+              live_session = client.session.save()
+              upload_workers = []
 
               if DIRECT_URL:
                   mode_icon = "⚡ 16x Direct Link"
@@ -573,9 +762,10 @@ jobs:
               else:
                   mode_icon = "⚡ Telegram"
 
+              filter_name = FILTER_LABELS.get(AUDIO_FILTER, "All Tracks")
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Initializing...",
+                  f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n🎛 **Filter:** `{filter_name}`\n\n⏳ Initializing...",
                   buttons=CANCEL_BTN,
               )
 
@@ -623,7 +813,7 @@ jobs:
                       await safe_edit(status_msg, "❌ Download failed — file save avvaledu.", buttons=None)
                       return
 
-                  await safe_edit(status_msg, f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`")
+                  await safe_edit(status_msg, f"⚙️ **Scanning & Filtering Audio Tracks ({filter_name})...**\n🎬 `{RAW_TITLE}`")
 
                   probe = json.loads(subprocess.check_output([
                       "ffprobe", "-v", "quiet", "-print_format", "json",
@@ -641,9 +831,8 @@ jobs:
                       return
 
                   title_langs = extract_langs_from_title(RAW_TITLE)
-                  ffmpeg_cmd = ["ffmpeg", "-y", "-i", movie_file]
-                  tracks_info = []
                   safe_title = re.sub(r'[\\/*?:"<>|]', "", RAW_TITLE)[:60].strip()
+                  all_tracks = []
 
                   for idx, st in enumerate(audio_streams):
                       tags = st.get("tags", {}) or {}
@@ -660,16 +849,35 @@ jobs:
 
                       codec_raw = (st.get("codec_name") or "audio").lower()
                       a_ext = CODEC_EXT.get(codec_raw, "mka")
-                      ch = st.get("channels")
+                      ch = st.get("channels") or 0
                       ch_desc = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else "")))
+                      is_dolby = (codec_raw in DOLBY_CODECS) or (ch >= 6)
 
                       bps = st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng")
                       br_str = f"{round(int(bps) / 1000)} kbps" if bps and str(bps).isdigit() else ""
                       desc = " • ".join([p for p in [codec_raw.upper(), ch_desc, br_str] if p]) or "Original Audio"
 
                       a_out = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{a_ext}"
-                      ffmpeg_cmd += ["-vn", "-map", f"0:a:{idx}", "-c:a", "copy", a_out]
-                      tracks_info.append({"path": a_out, "lang": lang, "desc": desc})
+                      all_tracks.append({
+                          "idx": idx,
+                          "path": a_out,
+                          "lang": lang,
+                          "desc": desc,
+                          "is_dolby": is_dolby,
+                      })
+
+                  selected_tracks, fell_back = apply_audio_filter(all_tracks, AUDIO_FILTER)
+                  fallback_note = "\n⚠️ _(Filter match avvaledu — all tracks extract chestunna)_" if fell_back else ""
+
+                  await safe_edit(
+                      status_msg,
+                      f"⚙️ **Extracting {len(selected_tracks)}/{len(all_tracks)} Audio Track(s)...**\n"
+                      f"🎬 `{RAW_TITLE}`{fallback_note}"
+                  )
+
+                  ffmpeg_cmd = ["ffmpeg", "-y", "-i", movie_file]
+                  for tr in selected_tracks:
+                      ffmpeg_cmd += ["-vn", "-map", f"0:a:{tr['idx']}", "-c:a", "copy", tr["path"]]
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -678,8 +886,15 @@ jobs:
                   shutil.rmtree("magnet_dl", ignore_errors=True)
                   shutil.rmtree("direct_dl", ignore_errors=True)
 
-                  total_tracks = len(tracks_info)
-                  for n, tr in enumerate(tracks_info, start=1):
+                  await safe_edit(
+                      status_msg,
+                      f"⚡ **Opening 4x Fast Upload Connections...**\n🎬 `{RAW_TITLE}`"
+                  )
+                  upload_workers = await create_upload_workers(live_session, count=4)
+                  print(f"4x Uploader ready with {len(upload_workers)} worker(s)", flush=True)
+
+                  total_tracks = len(selected_tracks)
+                  for n, tr in enumerate(selected_tracks, start=1):
                       size_mb = round(os.path.getsize(tr["path"]) / (1024 * 1024), 2)
                       caption = (
                           f"🎬 **{RAW_TITLE}**\n"
@@ -689,33 +904,29 @@ jobs:
                           f"📦 **Size:** {size_mb} MB"
                       )
                       label = f"⬆️ **Uploading ({n}/{total_tracks}) - {tr['lang']}**"
-                      await with_retry(
-                          lambda tr=tr, caption=caption, label=label: client.send_file(
-                              TARGET_CHAT_ID,
-                              tr["path"],
-                              caption=caption,
-                              attributes=[DocumentAttributeAudio(
-                                  duration=int(dur_sec),
-                                  title=f"{RAW_TITLE} - {tr['lang']}",
-                                  performer=tr["desc"],
-                              )],
-                              progress_callback=make_progress(status_msg, label, loop),
-                          ),
-                          status_msg,
+                      await smart_send_audio(
+                          client, upload_workers, tr, caption, label, dur_sec, status_msg, loop
                       )
 
                   total_time = round(time.time() - t0, 1)
+                  skipped = len(all_tracks) - total_tracks
+                  skip_txt = f" ({skipped} skipped by filter)" if skipped > 0 else ""
                   await safe_edit(
                       status_msg,
                       f"✅ **Done in {total_time}s!**\n"
                       f"🎬 `{RAW_TITLE}`\n"
-                      f"🎧 {total_tracks} uncompressed audio track(s) channel lo upload ayyayi.",
+                      f"🎧 {total_tracks} uncompressed audio track(s) channel lo upload ayyayi{skip_txt}.",
                       buttons=None,
                   )
               except Exception as e:
                   await safe_edit(status_msg, f"❌ **Error:** `{e}`", buttons=None)
                   raise
               finally:
+                  for w in upload_workers:
+                      try:
+                          await w.disconnect()
+                      except Exception:
+                          pass
                   shutil.rmtree("magnet_dl", ignore_errors=True)
                   shutil.rmtree("direct_dl", ignore_errors=True)
                   await client.disconnect()
