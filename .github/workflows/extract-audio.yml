@@ -51,7 +51,7 @@ jobs:
         run: |
           python3 -u - <<'EOF'
           import os, json, re, time, shutil, asyncio, subprocess, urllib.parse
-          from telethon import TelegramClient
+          from telethon import TelegramClient, Button
           from telethon.sessions import StringSession
           from telethon.errors import FloodWaitError, RpcCallFailError
           from telethon.tl.types import DocumentAttributeAudio
@@ -64,6 +64,8 @@ jobs:
           SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
           SRC_MSG_ID = int(os.environ.get("SRC_MSG_ID") or 0)
           MAGNET_LINK = os.environ.get("MAGNET_LINK", "").strip()
+
+          CANCEL_BTN = [[Button.inline("🛑 Cancel Extract", b"cancel_extract")]]
 
           def clean_title(text):
               text = re.sub(r'@\w+', '', text)
@@ -122,9 +124,9 @@ jobs:
                       found.append(full)
               return found
 
-          async def safe_edit(msg, text):
+          async def safe_edit(msg, text, buttons=CANCEL_BTN):
               try:
-                  await msg.edit(text)
+                  await msg.edit(text, buttons=buttons)
               except Exception:
                   pass
 
@@ -231,7 +233,6 @@ jobs:
               if not candidates:
                   raise RuntimeError("Magnet lo video file (.mkv/.mp4) emi dorakaledu.")
 
-              # Pick largest video file (ignores small sample clips)
               return max(candidates, key=os.path.getsize)
 
           async def main():
@@ -253,21 +254,21 @@ jobs:
               mode_icon = "🧲 Magnet" if MAGNET_LINK else "⚡ Telegram"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Initializing..."
+                  f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n\n⏳ Initializing...",
+                  buttons=CANCEL_BTN,
               )
 
               movie_file = None
               try:
                   if MAGNET_LINK:
                       movie_file = await download_magnet(MAGNET_LINK, status_msg)
-                      # Downloaded file name nunchi exact clean title teesko (language detection ki baguntundi)
                       file_base = os.path.splitext(os.path.basename(movie_file))[0]
                       if file_base:
                           RAW_TITLE = clean_title(file_base)
                   else:
                       msg = await client.get_messages(SRC_CHAT_ID, ids=SRC_MSG_ID)
                       if not msg or not msg.media:
-                          await safe_edit(status_msg, "❌ Movie file dorakaledu.")
+                          await safe_edit(status_msg, "❌ Movie file dorakaledu.", buttons=None)
                           return
 
                       file_size = getattr(msg.file, "size", 0) or 0
@@ -275,7 +276,8 @@ jobs:
                           gb = round(file_size / (1024 ** 3), 2)
                           await safe_edit(
                               status_msg,
-                              f"❌ **File too large ({gb} GB)!**\nTelegram max limit **4 GB** matrame."
+                              f"❌ **File too large ({gb} GB)!**\nTelegram max limit **4 GB** matrame.",
+                              buttons=None,
                           )
                           return
 
@@ -292,7 +294,7 @@ jobs:
                       )
 
                   if not movie_file or not os.path.exists(movie_file):
-                      await safe_edit(status_msg, "❌ Download failed — file save avvaledu.")
+                      await safe_edit(status_msg, "❌ Download failed — file save avvaledu.", buttons=None)
                       return
 
                   await safe_edit(status_msg, f"⚙️ **Extracting Original Audio Tracks...**\n🎬 `{RAW_TITLE}`")
@@ -309,7 +311,7 @@ jobs:
 
                   audio_streams = [st for st in probe.get("streams", []) if st.get("codec_type") == "audio"]
                   if not audio_streams:
-                      await safe_edit(status_msg, "❌ Ee movie lo audio tracks emi levu.")
+                      await safe_edit(status_msg, "❌ Ee movie lo audio tracks emi levu.", buttons=None)
                       return
 
                   title_langs = extract_langs_from_title(RAW_TITLE)
@@ -345,7 +347,6 @@ jobs:
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-                  # Free disk space before uploading
                   if os.path.exists(movie_file):
                       os.remove(movie_file)
                   shutil.rmtree("magnet_dl", ignore_errors=True)
@@ -381,10 +382,11 @@ jobs:
                       status_msg,
                       f"✅ **Done in {total_time}s!**\n"
                       f"🎬 `{RAW_TITLE}`\n"
-                      f"🎧 {total_tracks} uncompressed audio track(s) channel lo upload ayyayi."
+                      f"🎧 {total_tracks} uncompressed audio track(s) channel lo upload ayyayi.",
+                      buttons=None,
                   )
               except Exception as e:
-                  await safe_edit(status_msg, f"❌ **Error:** `{e}`")
+                  await safe_edit(status_msg, f"❌ **Error:** `{e}`", buttons=None)
                   raise
               finally:
                   shutil.rmtree("magnet_dl", ignore_errors=True)
