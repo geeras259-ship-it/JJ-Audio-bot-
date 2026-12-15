@@ -113,14 +113,40 @@ jobs:
               "mal": ("mal", "Malayalam"), "ml": ("mal", "Malayalam"), "malayalam": ("mal", "Malayalam"),
               "kan": ("kan", "Kannada"), "kn": ("kan", "Kannada"), "kannada": ("kan", "Kannada"),
               "eng": ("eng", "English"), "en": ("eng", "English"), "english": ("eng", "English"),
+              "jpn": ("jpn", "Japanese"), "ja": ("jpn", "Japanese"), "japanese": ("jpn", "Japanese"),
+              "kor": ("kor", "Korean"), "ko": ("kor", "Korean"), "korean": ("kor", "Korean"),
           }
 
           LANG_REGEX = re.compile(
-              r'\b(Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng)\b', re.I
+              r'\b(Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng|Japanese|Jpn|Korean|Kor)\b',
+              re.I
           )
 
           def detect_lang_from_text(text):
-              m = LANG_REGEX.search(text or "")
+              raw = str(text or "")
+              if not raw.strip():
+                  return ("und", "Unknown")
+
+              # 1. Explicit "Language: Malayalam" in Telegram caption
+              m_explicit = re.search(r'language\s*[:=-]\s*([a-zA-Z]+)', raw, flags=re.I)
+              if m_explicit:
+                  key = m_explicit.group(1).lower()
+                  if key in LANG_MAP:
+                      return LANG_MAP[key]
+
+              # 2. Trailing single-language bracket e.g. "... [Malayalam]"
+              m_end = re.search(r'\[([^\[\]+&/,]+)\]\s*$', raw)
+              if m_end:
+                  m_sub = LANG_REGEX.search(m_end.group(1))
+                  if m_sub:
+                      return LANG_MAP.get(m_sub.group(1).lower(), ("und", "Unknown"))
+
+              # 3. Strip multi-language pack tags like "[Hin + Mal + Kan]" before scanning
+              stripped = re.sub(r'\[[^\[\]]*[+&/,][^\[\]]*\]', ' ', raw)
+              stripped = re.sub(r'\([^()]*[+&/,][^()]*\)', ' ', stripped)
+              stripped = re.sub(r'[._-]+', ' ', stripped)
+
+              m = LANG_REGEX.search(stripped)
               if m:
                   return LANG_MAP.get(m.group(1).lower(), ("und", "Unknown"))
               return ("und", "Unknown")
@@ -367,7 +393,7 @@ jobs:
                   keep_indices = decision.get("keep_indices", [])
                   extra_audio_ids = [int(x) for x in decision.get("extra_audio_ids", [])]
 
-                  # 4. Download Extra Audios (if user added any)
+                  # 4. Download Extra Audios (Prioritize Caption "Language: ..." -> Stream Tag -> Clean Filename)
                   custom_audios = []
                   for idx, a_id in enumerate(extra_audio_ids, start=1):
                       a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
@@ -380,11 +406,29 @@ jobs:
                       )
                       a_probe = probe_file(a_path)
                       a_st = next((s for s in a_probe.get("streams", []) if s.get("codec_type") == "audio"), {})
-                      hint = f"{os.path.basename(a_path)} {a_msg.text or ''}"
-                      iso, lang_name = detect_lang_from_text(hint)
+                      a_tags = a_st.get("tags", {}) or {}
+
+                      # Priority 1: Caption (reads "🌐 Language: Malayalam" / "Kannada")
+                      iso, lang_name = detect_lang_from_text(a_msg.text or "")
+
+                      # Priority 2: Embedded audio stream metadata tag (mal, kan, hin, etc.)
                       if iso == "und":
-                          code = (a_st.get("tags", {}).get("language") or "").lower()
-                          iso, lang_name = LANG_MAP.get(code, ("und", f"Extra Audio {idx}"))
+                          code = (a_tags.get("language") or "").lower()
+                          if code in LANG_MAP:
+                              iso, lang_name = LANG_MAP[code]
+
+                      # Priority 3: Stream title tag
+                      if iso == "und":
+                          iso, lang_name = detect_lang_from_text(a_tags.get("title") or "")
+
+                      # Priority 4: Clean filename (ignoring "[Hin + Mal + Kan]" pack tags)
+                      if iso == "und":
+                          iso, lang_name = detect_lang_from_text(os.path.basename(a_path))
+
+                      if iso == "und":
+                          lang_name = f"Extra Audio {idx}"
+
+                      log(f"Extra Audio #{idx} tagged as: {lang_name} ({iso})")
                       custom_audios.append((a_path, iso, lang_name, format_audio_desc(a_st)))
 
                   # 5. Remux Kept Original Tracks + Extra Audios into One Clean Movie
