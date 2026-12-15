@@ -73,6 +73,16 @@ function isAudioOnlyMedia(msg) {
   return false;
 }
 
+function formatExtraAudioDisplayName(fileName, caption = "") {
+  const cap = String(caption || "");
+  const m = cap.match(/language\s*[:=-]\s*([a-zA-Z]+)/i);
+  if (m && m[1]) {
+    const lang = m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
+    return `${lang} • ${fileName}`;
+  }
+  return fileName;
+}
+
 function extractMagnetInfo(raw = "") {
   const m = String(raw).match(/(magnet:\?[^\s]+)/i);
   if (!m) return null;
@@ -1080,7 +1090,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         const tj = activeTrackJobs.get(state.jobId);
         if (tj && tj.status === "waiting") {
           tj.extraAudioIds.push(String(msgId));
-          tj.extraAudioNames.push(fileName);
+          tj.extraAudioNames.push(formatExtraAudioDisplayName(fileName, msg.caption));
           const ui = buildTrackMenuUI(tj);
           return editMsg(chatId, tj.promptMsgId, ui.text, ui.buttons);
         }
