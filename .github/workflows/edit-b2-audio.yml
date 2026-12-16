@@ -1,0 +1,620 @@
+name: Edit Backblaze B2 Movie Audio (Add / Remove + Rename)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+      chat_id:
+        required: true
+      b2_file_name:
+        required: true
+      b2_key_id:
+        required: true
+      b2_app_key:
+        required: true
+      b2_bucket:
+        required: true
+      bot_base_url:
+        required: true
+
+jobs:
+  edit-b2-audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Mask Temporary B2 Keys
+        run: |
+          echo "::add-mask::${{ inputs.b2_key_id }}"
+          echo "::add-mask::${{ inputs.b2_app_key }}"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-telethon-rclone
+
+      - name: Install dependencies
+        run: pip install -q telethon cryptg FastTelethonhelper
+
+      - name: Install FFmpeg & Rclone
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          curl -s https://rclone.org/install.sh | sudo bash
+
+      - name: Download from B2, Manage Audio, Update Filename & Re-upload
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          SRC_CHAT_ID: ${{ inputs.chat_id }}
+          B2_FILE_NAME: ${{ inputs.b2_file_name }}
+          B2_KEY_ID: ${{ inputs.b2_key_id }}
+          B2_APP_KEY: ${{ inputs.b2_app_key }}
+          B2_BUCKET: ${{ inputs.b2_bucket }}
+          BOT_BASE_URL: ${{ inputs.bot_base_url }}
+        run: |
+          python3 -u - <<'EOF'
+          import os, re, json, time, asyncio, subprocess, urllib.request
+          from collections import deque
+          from telethon import TelegramClient
+          from FastTelethonhelper import fast_download
+
+          API_ID = int(os.environ["TG_API_ID"])
+          API_HASH = os.environ["TG_API_HASH"]
+          BOT_TOKEN = os.environ["BOT_TOKEN"]
+          JOB_ID = os.environ["JOB_ID"].strip()
+          SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
+          B2_FILE_NAME = os.environ["B2_FILE_NAME"].strip()
+          B2_KEY_ID = os.environ["B2_KEY_ID"].strip()
+          B2_APP_KEY = os.environ["B2_APP_KEY"].strip()
+          B2_BUCKET = os.environ["B2_BUCKET"].strip()
+          BOT_BASE_URL = os.environ["BOT_BASE_URL"].strip().rstrip("/")
+
+          B2_DIR = os.path.dirname(B2_FILE_NAME)
+          ORIG_BASE = os.path.basename(B2_FILE_NAME)
+          ORIG_STEM, ORIG_EXT = os.path.splitext(ORIG_BASE)
+          if not ORIG_EXT:
+              ORIG_EXT = ".mkv"
+
+          def log(msg):
+              print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+          def fmt_dur(sec):
+              sec = max(0, int(sec))
+              h, rem = divmod(sec, 3600)
+              m, s = divmod(rem, 60)
+              return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
+
+          LANG_MAP = {
+              "tel": ("tel", "Telugu"), "te": ("tel", "Telugu"), "telugu": ("tel", "Telugu"),
+              "tam": ("tam", "Tamil"), "ta": ("tam", "Tamil"), "tamil": ("tam", "Tamil"),
+              "hin": ("hin", "Hindi"), "hi": ("hin", "Hindi"), "hindi": ("hin", "Hindi"),
+              "mal": ("mal", "Malayalam"), "ml": ("mal", "Malayalam"), "malayalam": ("mal", "Malayalam"),
+              "kan": ("kan", "Kannada"), "kn": ("kan", "Kannada"), "kannada": ("kan", "Kannada"),
+              "eng": ("eng", "English"), "en": ("eng", "English"), "english": ("eng", "English"),
+              "jpn": ("jpn", "Japanese"), "ja": ("jpn", "Japanese"), "japanese": ("jpn", "Japanese"),
+              "kor": ("kor", "Korean"), "ko": ("kor", "Korean"), "korean": ("kor", "Korean"),
+          }
+
+          LANG_TOKEN_RE = r'(?:Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng|Japanese|Jpn|Korean|Kor)'
+          LANG_REGEX = re.compile(rf'\b({LANG_TOKEN_RE})\b', re.I)
+
+          KNOWN_LANG_WORDS = {
+              "telugu", "tel", "tamil", "tam", "hindi", "hin",
+              "malayalam", "mal", "kannada", "kan", "english", "eng",
+              "japanese", "jpn", "korean", "kor", "dual", "multi", "audio", "org", "orig"
+          }
+
+          def detect_lang_from_text(text):
+              raw = str(text or "")
+              if not raw.strip():
+                  return ("und", "Unknown")
+
+              m_explicit = re.search(r'language\s*[:=-]\s*([a-zA-Z]+)', raw, flags=re.I)
+              if m_explicit:
+                  key = m_explicit.group(1).lower()
+                  if key in LANG_MAP:
+                      return LANG_MAP[key]
+
+              m_end = re.search(r'\[([^\[\]+&/,]+)\]\s*$', raw)
+              if m_end:
+                  m_sub = LANG_REGEX.search(m_end.group(1))
+                  if m_sub:
+                      return LANG_MAP.get(m_sub.group(1).lower(), ("und", "Unknown"))
+
+              stripped = re.sub(r'\[[^\[\]]*[+&/,][^\[\]]*\]', ' ', raw)
+              stripped = re.sub(r'\([^()]*[+&/,][^()]*\)', ' ', stripped)
+              stripped = re.sub(r'[._-]+', ' ', stripped)
+
+              m = LANG_REGEX.search(stripped)
+              if m:
+                  return LANG_MAP.get(m.group(1).lower(), ("und", "Unknown"))
+              return ("und", "Unknown")
+
+          def build_updated_filename(base_title, final_audio_meta, ext=".mkv"):
+              langs = []
+              for _, lang_name, _ in final_audio_meta:
+                  ln = (lang_name or "").strip()
+                  if ln and not ln.lower().startswith(("track ", "extra audio", "unknown", "und")):
+                      if ln not in langs:
+                          langs.append(ln)
+
+              stem = re.sub(r'\.(mkv|mp4|avi|mov|m4v|webm|ts)$', '', base_title.strip(), flags=re.I)
+              if not langs:
+                  safe = re.sub(r'[\\/*?:"<>|]', "", stem).strip()
+                  return f"{safe or 'Movie'}{ext}"
+
+              lang_tag = "[" + " + ".join(langs) + "]"
+
+              def is_lang_bracket(inner):
+                  if re.search(r'\b(2160p|1080p|720p|480p|4k|hdr|web|bluray|hevc|x264|x265|10bit)\b', inner, flags=re.I):
+                      return False
+                  tokens = [t.lower() for t in re.findall(r'[A-Za-z]+', inner)]
+                  if not tokens:
+                      return False
+                  has_real_lang = any(re.fullmatch(LANG_TOKEN_RE, t, flags=re.I) for t in tokens)
+                  if not has_real_lang:
+                      return False
+                  return all(t in KNOWN_LANG_WORDS for t in tokens)
+
+              replaced = False
+              def repl_bracket(m):
+                  nonlocal replaced
+                  if not replaced and is_lang_bracket(m.group(1)):
+                      replaced = True
+                      return lang_tag
+                  return m.group(0)
+
+              # 1. Replace existing [Telugu + Hindi] or (Tel + Eng) bracket
+              updated = re.sub(r'[\[\(]([^\[\]\(\)]+)[\]\)]', repl_bracket, stem)
+
+              # 2. Replace unbracketed multi-language chain like "Tel + Tam + Hin" or "Hindi-Telugu"
+              if not replaced:
+                  chain_re = re.compile(
+                      rf'(?<!\w){LANG_TOKEN_RE}(?:\s*[+&/,_-]\s*|\s+){LANG_TOKEN_RE}(?:(?:\s*[+&/,_-]\s*|\s+){LANG_TOKEN_RE})*(?!\w)',
+                      flags=re.I
+                  )
+                  m_chain = chain_re.search(updated)
+                  if m_chain:
+                      before = updated[:m_chain.start()]
+                      inside_bracket = (before.count("[") > before.count("]")) or (before.count("(") > before.count(")"))
+                      rep = " + ".join(langs) if inside_bracket else lang_tag
+                      updated = updated[:m_chain.start()] + rep + updated[m_chain.end():]
+                      replaced = True
+
+              # 3. Replace single trailing language word e.g. "Salaar 2023 1080p Telugu"
+              if not replaced:
+                  trail_re = re.compile(rf'(?<=[\s._\-|]){LANG_TOKEN_RE}\s*$', flags=re.I)
+                  if trail_re.search(updated):
+                      updated = trail_re.sub(lang_tag, updated, count=1)
+                      replaced = True
+
+              # 4. Otherwise append [Lang1 + Lang2] cleanly
+              if not replaced:
+                  updated = f"{updated} {lang_tag}"
+
+              updated = re.sub(r'\s{2,}', ' ', updated).strip()
+              safe = re.sub(r'[\\/*?:"<>|]', "", updated).strip()
+              return f"{safe or 'Movie'}{ext}"
+
+          def probe_file(path):
+              return json.loads(subprocess.check_output([
+                  "ffprobe", "-v", "quiet", "-print_format", "json",
+                  "-show_format", "-show_streams", path
+              ]))
+
+          def get_duration_sec(probe_data):
+              try:
+                  d = float((probe_data.get("format") or {}).get("duration") or 0)
+                  if d > 0:
+                      return d
+              except Exception:
+                  pass
+              for s in probe_data.get("streams", []):
+                  try:
+                      d = float(s.get("duration") or 0)
+                      if d > 0:
+                          return d
+                  except Exception:
+                      pass
+              return 0.0
+
+          def format_audio_desc(st):
+              codec = (st.get("codec_name") or "AUDIO").upper()
+              ch = st.get("channels")
+              ch_str = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("2.0" if ch == 2 else (f"{ch}ch" if ch else "")))
+              parts = [p for p in [codec, ch_str] if p]
+              return " ".join(parts)
+
+          def post_json(url, payload):
+              data = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def get_json(url):
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def rclone_env():
+              env = os.environ.copy()
+              env["RCLONE_CONFIG_B2_TYPE"] = "b2"
+              env["RCLONE_CONFIG_B2_ACCOUNT"] = B2_KEY_ID
+              env["RCLONE_CONFIG_B2_KEY"] = B2_APP_KEY
+              return env
+
+          async def download_from_b2_rclone(remote_path, local_path, status_msg, stall_timeout=180):
+              cmd = [
+                  "rclone", "copyto", f"b2:{B2_BUCKET}/{remote_path}", local_path,
+                  "--transfers", "16", "--multi-thread-streams", "16",
+                  "--stats", "3s", "--stats-one-line", "-v"
+              ]
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=rclone_env()
+              )
+              err_tail = deque(maxlen=10)
+              last_edit = 0.0
+
+              while True:
+                  try:
+                      line = await asyncio.wait_for(proc.stderr.readline(), timeout=stall_timeout)
+                  except asyncio.TimeoutError:
+                      proc.kill()
+                      await proc.wait()
+                      raise RuntimeError(f"B2 download stuck for {stall_timeout}s")
+
+                  if not line:
+                      break
+                  txt = line.decode("utf-8", errors="ignore").strip()
+                  if txt:
+                      err_tail.append(txt)
+                  m = re.search(r'(\d+)%.*?,\s*([\d.]+\s*\w+/s)', txt)
+                  now = time.time()
+                  if m and (now - last_edit >= 4):
+                      last_edit = now
+                      pct = int(m.group(1))
+                      speed = m.group(2)
+                      filled = pct // 10
+                      bar = "█" * filled + "░" * (10 - filled)
+                      try:
+                          await status_msg.edit(
+                              f"⬇️ **Downloading Movie from B2...**\n"
+                              f"🎬 `{ORIG_BASE}`\n🪣 Bucket: `{B2_BUCKET}`\n\n"
+                              f"`[{bar}]` **{pct}%** • ⚡ `{speed}`"
+                          )
+                      except Exception:
+                          pass
+
+              rc = await proc.wait()
+              if rc != 0:
+                  raise RuntimeError(f"rclone B2 download failed: {' | '.join(list(err_tail)[-3:])[:300]}")
+
+          async def run_ffmpeg_with_progress(cmd, total_dur_sec, title_label, movie_label, status_msg, stall_timeout=240):
+              log(f"Starting FFmpeg: {title_label}")
+              full_cmd = [cmd[0], "-progress", "pipe:1", "-nostats"] + cmd[1:]
+              proc = await asyncio.create_subprocess_exec(
+                  *full_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+              )
+              stderr_tail = deque(maxlen=15)
+
+              async def drain_stderr():
+                  while True:
+                      line = await proc.stderr.readline()
+                      if not line:
+                          break
+                      txt = line.decode("utf-8", errors="ignore").strip()
+                      if txt:
+                          stderr_tail.append(txt)
+
+              err_task = asyncio.create_task(drain_stderr())
+              cur_sec = 0.0
+              speed_str = "..."
+              last_edit = 0.0
+
+              try:
+                  while True:
+                      try:
+                          line = await asyncio.wait_for(proc.stdout.readline(), timeout=stall_timeout)
+                      except asyncio.TimeoutError:
+                          proc.kill()
+                          await proc.wait()
+                          raise RuntimeError(f"{title_label} stuck (no progress for {stall_timeout}s)")
+
+                      if not line:
+                          break
+                      txt = line.decode("utf-8", errors="ignore").strip()
+                      if txt.startswith("out_time_us="):
+                          val = txt.split("=", 1)[1].strip()
+                          if val.isdigit():
+                              cur_sec = int(val) / 1_000_000.0
+                      elif txt.startswith("speed="):
+                          speed_str = txt.split("=", 1)[1].strip()
+                      elif txt.startswith("progress="):
+                          pct = int(min(100, (cur_sec / total_dur_sec) * 100)) if total_dur_sec > 0 else 0
+                          now = time.time()
+                          if now - last_edit >= 5 or txt == "progress=end":
+                              last_edit = now
+                              filled = pct // 10
+                              bar = "█" * filled + "░" * (10 - filled)
+                              try:
+                                  await status_msg.edit(
+                                      f"⚡ **{title_label}**\n"
+                                      f"🎬 `{movie_label}`\n\n"
+                                      f"`[{bar}]` **{pct}%**\n"
+                                      f"⏱ `{fmt_dur(cur_sec)}` / `{fmt_dur(total_dur_sec)}` • ⚡ `{speed_str}`"
+                                  )
+                              except Exception:
+                                  pass
+              finally:
+                  await err_task
+
+              rc = await proc.wait()
+              if rc != 0:
+                  err_summary = " | ".join(list(stderr_tail)[-4:])
+                  raise RuntimeError(f"FFmpeg failed (code {rc}): {err_summary[:350]}")
+
+          async def upload_with_rclone(local_path, remote_path, display_name, status_msg, stall_timeout=180):
+              total_bytes = os.path.getsize(local_path)
+              size_gb = round(total_bytes / (1024 ** 3), 2)
+              await status_msg.edit(
+                  f"🚀 **Uploading Updated Movie to B2...**\n"
+                  f"🎬 `{display_name}`\n🪣 Bucket: `{B2_BUCKET}`\n📦 Size: `{size_gb} GB`"
+              )
+
+              cmd = [
+                  "rclone", "copyto", local_path, f"b2:{B2_BUCKET}/{remote_path}",
+                  "--b2-chunk-size", "64M", "--b2-upload-cutoff", "64M",
+                  "--transfers", "16", "--stats", "3s", "--stats-one-line", "-v"
+              ]
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=rclone_env()
+              )
+              err_tail = deque(maxlen=10)
+              last_edit = 0.0
+
+              while True:
+                  try:
+                      line = await asyncio.wait_for(proc.stderr.readline(), timeout=stall_timeout)
+                  except asyncio.TimeoutError:
+                      proc.kill()
+                      await proc.wait()
+                      raise RuntimeError(f"B2 upload stuck for {stall_timeout}s")
+
+                  if not line:
+                      break
+                  txt = line.decode("utf-8", errors="ignore").strip()
+                  if txt:
+                      err_tail.append(txt)
+                  m = re.search(r'(\d+)%.*?,\s*([\d.]+\s*\w+/s)', txt)
+                  now = time.time()
+                  if m and (now - last_edit >= 4):
+                      last_edit = now
+                      pct = int(m.group(1))
+                      speed = m.group(2)
+                      filled = pct // 10
+                      bar = "█" * filled + "░" * (10 - filled)
+                      try:
+                          await status_msg.edit(
+                              f"🚀 **Uploading Updated Movie to B2...**\n"
+                              f"🎬 `{display_name}`\n🪣 Bucket: `{B2_BUCKET}`\n\n"
+                              f"`[{bar}]` **{pct}%**\n📦 Size: `{size_gb} GB` • ⚡ `{speed}`"
+                          )
+                      except Exception:
+                          pass
+
+              rc = await proc.wait()
+              if rc != 0:
+                  raise RuntimeError(f"rclone upload failed: {' | '.join(list(err_tail)[-3:])[:300]}")
+              return size_gb
+
+          async def main():
+              t0 = time.time()
+              os.makedirs("work", exist_ok=True)
+              client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
+              status_msg = await client.send_message(
+                  SRC_CHAT_ID,
+                  f"⬇️ **Downloading Movie from B2...**\n🎬 `{ORIG_BASE}`\n🪣 Bucket: `{B2_BUCKET}`"
+              )
+
+              try:
+                  # 1. Download existing movie from B2
+                  movie_file = f"work/src_movie{ORIG_EXT}"
+                  await download_from_b2_rclone(B2_FILE_NAME, movie_file, status_msg)
+
+                  movie_probe = probe_file(movie_file)
+                  total_duration = get_duration_sec(movie_probe)
+                  movie_streams = movie_probe.get("streams", [])
+                  video_streams = [s for s in movie_streams if s.get("codec_type") == "video"]
+                  if not video_streams:
+                      await status_msg.edit("❌ Ee B2 file lo video track ledu!")
+                      return
+
+                  orig_audios = [s for s in movie_streams if s.get("codec_type") == "audio"]
+                  sub_streams = [s for s in movie_streams if s.get("codec_type") == "subtitle"]
+
+                  # 2. Scan existing audio tracks & send interactive menu to bot
+                  title_langs = [LANG_MAP[m.lower()] for m in LANG_REGEX.findall(ORIG_STEM) if m.lower() in LANG_MAP]
+                  scanned_tracks = []
+                  for i, st in enumerate(orig_audios):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      if code in LANG_MAP:
+                          iso, lang_name = LANG_MAP[code]
+                      else:
+                          iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                          if iso == "und":
+                              iso, lang_name = title_langs[i] if i < len(title_langs) else ("und", f"Track {i+1}")
+                      scanned_tracks.append({
+                          "index": i, "iso": iso, "lang": lang_name, "desc": format_audio_desc(st)
+                      })
+
+                  await status_msg.edit(
+                      f"🎧 **B2 Movie Ready — {len(scanned_tracks)} Existing Track(s) Found!**\n"
+                      f"👇 Kindha menu lo kotha audio(s) forward chesi **Confirm** click chey..."
+                  )
+
+                  post_json(f"{BOT_BASE_URL}/track-select/{BOT_TOKEN}", {
+                      "job_id": JOB_ID,
+                      "chat_id": SRC_CHAT_ID,
+                      "movie_title": ORIG_STEM,
+                      "tracks": scanned_tracks,
+                      "is_b2_edit": True
+                  })
+
+                  # 3. Wait for user to forward new audio(s) and click Confirm
+                  decision = None
+                  wait_start = time.time()
+                  while time.time() - wait_start < 900:
+                      await asyncio.sleep(3)
+                      try:
+                          res = get_json(f"{BOT_BASE_URL}/job-decision/{BOT_TOKEN}/{JOB_ID}")
+                          if res.get("status") in ("confirmed", "cancelled"):
+                              decision = res
+                              break
+                      except Exception:
+                          pass
+
+                  if not decision or decision.get("status") == "cancelled":
+                      await status_msg.edit("🛑 **B2 Edit Cancelled / Timed out.**")
+                      return
+
+                  keep_indices = decision.get("keep_indices", [])
+                  extra_audio_ids = [int(x) for x in decision.get("extra_audio_ids", [])]
+
+                  # 4. Download newly forwarded audio(s) from Telegram
+                  custom_audios = []
+                  for idx, a_id in enumerate(extra_audio_ids, start=1):
+                      a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
+                      if not a_msg or not a_msg.media:
+                          continue
+                      await status_msg.edit(f"⬇️ **Downloading New Audio ({idx}/{len(extra_audio_ids)})...**")
+                      a_path = await asyncio.wait_for(
+                          fast_download(client, a_msg, reply=status_msg, download_folder="work/"),
+                          timeout=600
+                      )
+                      a_probe = probe_file(a_path)
+                      a_st = next((s for s in a_probe.get("streams", []) if s.get("codec_type") == "audio"), {})
+                      a_tags = a_st.get("tags", {}) or {}
+
+                      iso, lang_name = detect_lang_from_text(a_msg.text or "")
+                      if iso == "und":
+                          code = (a_tags.get("language") or "").lower()
+                          if code in LANG_MAP:
+                              iso, lang_name = LANG_MAP[code]
+                      if iso == "und":
+                          iso, lang_name = detect_lang_from_text(a_tags.get("title") or "")
+                      if iso == "und":
+                          iso, lang_name = detect_lang_from_text(os.path.basename(a_path))
+                      if iso == "und":
+                          lang_name = f"Extra Audio {idx}"
+
+                      log(f"New Audio #{idx} tagged as: {lang_name} ({iso})")
+                      custom_audios.append((a_path, iso, lang_name, format_audio_desc(a_st)))
+
+                  # 5. Build final audio metadata & auto-updated filename
+                  final_audio_meta = []
+                  cmd = ["ffmpeg", "-y", "-i", movie_file]
+                  for a_path, _, _, _ in custom_audios:
+                      cmd += ["-i", a_path]
+
+                  cmd += ["-map", "0:v:0"]
+                  for idx in keep_indices:
+                      if 0 <= idx < len(scanned_tracks):
+                          tr = scanned_tracks[idx]
+                          cmd += ["-map", f"0:a:{idx}"]
+                          final_audio_meta.append((tr["iso"], tr["lang"], tr["desc"]))
+
+                  for i, (_, iso, lang_name, desc) in enumerate(custom_audios):
+                      cmd += ["-map", f"{i+1}:a:0"]
+                      final_audio_meta.append((iso, lang_name, desc))
+
+                  new_base_name = build_updated_filename(ORIG_BASE, final_audio_meta, ".mkv")
+                  new_title_meta = os.path.splitext(new_base_name)[0]
+                  new_b2_path = f"{B2_DIR}/{new_base_name}" if B2_DIR else new_base_name
+                  out_mkv = f"work/{new_base_name}"
+
+                  cmd += ["-map", "0:s?"]
+                  cmd += ["-map_metadata", "-1", "-c:v", "copy", "-c:a", "copy"]
+
+                  for i, st in enumerate(sub_streams):
+                      s_codec = (st.get("codec_name") or "").lower()
+                      cmd += [f"-c:s:{i}", "srt" if s_codec == "mov_text" else "copy"]
+
+                  cmd += ["-metadata", f"title={new_title_meta}"]
+
+                  for i, (iso, lang_name, desc) in enumerate(final_audio_meta):
+                      track_label = f"{lang_name} ({desc})" if desc else lang_name
+                      cmd += [
+                          f"-metadata:s:a:{i}", f"language={iso}",
+                          f"-metadata:s:a:{i}", f"title={track_label}"
+                      ]
+
+                  for i, st in enumerate(sub_streams):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      if code in LANG_MAP:
+                          iso, lang_name = LANG_MAP[code]
+                      else:
+                          iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                          if iso == "und":
+                              iso, lang_name = ("eng", "English")
+                      cmd += [
+                          f"-metadata:s:s:{i}", f"language={iso}",
+                          f"-metadata:s:s:{i}", f"title={lang_name}"
+                      ]
+
+                  cmd.append(out_mkv)
+                  await run_ffmpeg_with_progress(
+                      cmd, total_duration, "Remuxing Updated Movie", new_base_name, status_msg, stall_timeout=180
+                  )
+
+                  if os.path.exists(movie_file):
+                      os.remove(movie_file)
+                  for a_path, _, _, _ in custom_audios:
+                      if os.path.exists(a_path):
+                          os.remove(a_path)
+
+                  # 6. Upload updated file to B2
+                  new_size_gb = await upload_with_rclone(out_mkv, new_b2_path, new_base_name, status_msg)
+
+                  if os.path.exists(out_mkv):
+                      os.remove(out_mkv)
+
+                  # 7. Hard-delete old B2 file if filename changed (so 10 GB limit isn't wasted)
+                  old_deleted = False
+                  if new_b2_path != B2_FILE_NAME:
+                      del_res = subprocess.run(
+                          ["rclone", "deletefile", "--b2-hard-delete", f"b2:{B2_BUCKET}/{B2_FILE_NAME}"],
+                          env=rclone_env(),
+                          check=False
+                      )
+                      old_deleted = (del_res.returncode == 0)
+
+                  total_time = fmt_dur(time.time() - t0)
+                  lang_summary = ", ".join(f"{ln} ({desc})" for _, ln, desc in final_audio_meta)
+                  del_note = "\n🗑 **Old File Removed:** Yes (Hard-deleted)" if old_deleted else ""
+                  await status_msg.edit(
+                      f"✅ **B2 Movie Updated in {total_time}!**\n\n"
+                      f"📁 **Old Name:** `{ORIG_BASE}`\n"
+                      f"🆕 **New Name:** `{new_base_name}` ({new_size_gb} GB)\n"
+                      f"🎧 **Audios ({len(final_audio_meta)}):** `{lang_summary}`\n"
+                      f"🪣 **Bucket:** `{B2_BUCKET}`{del_note}"
+                  )
+              except Exception as e:
+                  try:
+                      await status_msg.edit(f"❌ **B2 Edit Failed:**\n`{str(e)[:900]}`")
+                  except Exception:
+                      pass
+                  raise
+              finally:
+                  await client.disconnect()
+
+          asyncio.run(main())
+          EOF
