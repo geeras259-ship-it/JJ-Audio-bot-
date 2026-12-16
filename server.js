@@ -39,15 +39,19 @@ const EXTRACT_FILTERS = {
 };
 
 function buildExtractPromptUI(selected = "all") {
-  const mk = (key, label) => ({
-    text: `${selected === key ? "✅ " : ""}${label}`,
-    callback_data: `set_ext_f_${key}`,
-  });
+  const mk = (key, label) => {
+    const isSel = selected === key;
+    return {
+      text: `${isSel ? "✅ " : ""}${label}`,
+      callback_data: `set_ext_f_${key}`,
+      ...(isSel ? { style: "success" } : {}),
+    };
+  };
 
   return {
     text:
       `🎧 <b>Audio Extract Mode ON!</b>\n` +
-      `🎛 <b>Active Filter:</b> <code>${EXTRACT_FILTERS[selected] || "All Tracks"}</code>\n\n` +
+      `<blockquote>🎛 <b>Active Filter:</b> <code>${EXTRACT_FILTERS[selected] || "All Tracks"}</code></blockquote>\n` +
       `Kindha filter select chesi, <b>Movie File</b> / <b>Magnet Link</b> / <b>Direct Link</b> pampu:`,
     buttons: [
       [mk("all", "All Tracks"), mk("dolby", "🔊 Only Dolby 5.1")],
@@ -312,8 +316,8 @@ function buildB2MovieListUI(acc, files, page = 0) {
   });
 
   const navRow = [];
-  if (safePage > 0) navRow.push({ text: "⬅️ Prev", callback_data: `eb2_p_${safePage - 1}` });
-  if (safePage < totalPages - 1) navRow.push({ text: "Next ➡️", callback_data: `eb2_p_${safePage + 1}` });
+  if (safePage > 0) navRow.push({ text: "⬅️ Prev", callback_data: `eb2_p_${safePage - 1}`, style: "primary" });
+  if (safePage < totalPages - 1) navRow.push({ text: "Next ➡️", callback_data: `eb2_p_${safePage + 1}`, style: "primary" });
   if (navRow.length) buttons.push(navRow);
 
   buttons.push([
@@ -324,8 +328,8 @@ function buildB2MovieListUI(acc, files, page = 0) {
   return {
     text:
       `🎛 <b>Edit Audio on B2 Movie</b>\n` +
-      `🪣 Bucket: <b>${acc.name}</b> (<code>${esc(acc.bucket)}</code>)\n` +
-      `📄 Movies: <b>${files.length}</b> (Page ${safePage + 1}/${totalPages})\n\n` +
+      `<blockquote>🪣 Bucket: <b>${acc.name}</b> (<code>${esc(acc.bucket)}</code>)\n` +
+      `📄 Movies: <b>${files.length}</b> • Page ${safePage + 1}/${totalPages}</blockquote>\n` +
       `Kotha audio add/edit cheyyalsina movie select chey:`,
     buttons,
   };
@@ -460,9 +464,9 @@ async function cancelAllJobs(chatId, msgId = null) {
 
   const stoppedGH = await cancelRunningWorkflows();
   const txt =
-    `🛑 <b>Cancelled Successfully!</b>\n\n` +
-    `• Cleared Queue: <b>${clearedQueue}</b> movie(s)\n` +
-    `• Stopped GitHub Jobs: <b>${stoppedGH}</b>\n\n` +
+    `🛑 <b>Cancelled Successfully!</b>\n` +
+    `<blockquote>• Cleared Queue: <b>${clearedQueue}</b> movie(s)\n` +
+    `• Stopped GitHub Jobs: <b>${stoppedGH}</b></blockquote>\n\n` +
     MAIN_MENU_TEXT;
 
   if (msgId) return editMsg(chatId, msgId, txt, MAIN_MENU_BTN);
@@ -474,38 +478,40 @@ function buildTrackMenuUI(tj) {
   const keptCount = tj.keepIndices.length;
   const extraCount = tj.extraAudioIds.length;
 
+  let trackLines = "";
+  tj.tracks.forEach((tr) => {
+    const isKept = tj.keepIndices.includes(tr.index);
+    const icon = isKept ? "🟢" : "🔴";
+    trackLines += `${icon} <b>Track ${tr.index + 1}:</b> ${esc(tr.lang)} (${esc(tr.desc)})\n`;
+  });
+
   let text =
     `🎧 <b>Audio Track Manager${tj.isB2Edit ? " (B2 Edit)" : ""}</b>\n` +
     `🎬 <b>${esc(tj.movieTitle)}</b>\n\n` +
-    `Existing tracks (${keptCount}/${tj.tracks.length} kept):\n`;
-
-  tj.tracks.forEach((tr) => {
-    const isKept = tj.keepIndices.includes(tr.index);
-    const icon = isKept ? "✅" : "❌";
-    text += `${icon} <b>Track ${tr.index + 1}:</b> ${esc(tr.lang)} (${esc(tr.desc)})\n`;
-  });
+    `<b>Existing tracks (${keptCount}/${tj.tracks.length} kept):</b>\n` +
+    `<blockquote>${trackLines.trim() || "No tracks"}</blockquote>`;
 
   if (extraCount > 0) {
-    text += `\n➕ <b>Added New Audios (${extraCount}):</b>\n`;
-    tj.extraAudioNames.forEach((n, i) => {
-      text += `   ${i + 1}. ${esc(n)}\n`;
-    });
+    const extraLines = tj.extraAudioNames.map((n, i) => `➕ ${i + 1}. ${esc(n)}`).join("\n");
+    text += `\n<b>Added New Audios (${extraCount}):</b>\n<blockquote>${extraLines}</blockquote>`;
   }
 
   text +=
-    `\n💡 <i>Kotha audio add cheyyalante direct ga ee chat lo audio file(s) forward chey — ventane list lo add avuthundi! File name lo kuda audio auto-update avuthundi.</i>`;
+    `\n💡 <i>Kotha audio add cheyyalante direct ga ee chat lo audio file(s) forward chey — ventane add avuthundi &amp; file name lo kuda auto-update avuthundi!</i>`;
 
   const buttons = tj.tracks.map((tr) => {
     const isKept = tj.keepIndices.includes(tr.index);
     return [
-      {
-        text: isKept
-          ? `🗑 Remove: ${tr.lang} (${tr.desc})`
-          : `♻️ Restore: ${tr.lang} (${tr.desc})`,
-        callback_data: isKept
-          ? `ask_rm_tr_${tj.jobId}_${tr.index}`
-          : `restore_tr_${tj.jobId}_${tr.index}`,
-      },
+      isKept
+        ? {
+            text: `🗑 Remove: ${tr.lang} (${tr.desc})`,
+            callback_data: `ask_rm_tr_${tj.jobId}_${tr.index}`,
+          }
+        : {
+            text: `♻️ Restore: ${tr.lang} (${tr.desc})`,
+            callback_data: `restore_tr_${tj.jobId}_${tr.index}`,
+            style: "success",
+          },
     ];
   });
 
@@ -514,16 +520,22 @@ function buildTrackMenuUI(tj) {
       {
         text: `🗑 Clear New Audios (${extraCount})`,
         callback_data: `ask_clr_ext_${tj.jobId}`,
+        style: "danger",
       },
     ]);
   }
 
   buttons.push([
     {
-      text: tj.isB2Edit ? "🚀 Confirm & Update B2" : "🚀 Confirm & Upload to B2",
+      text: tj.isB2Edit ? "🚀 Confirm & Update B2" : "🚀 Confirm & Upload",
       callback_data: `confirm_tr_${tj.jobId}`,
+      style: "success",
     },
-    { text: "❌ Cancel Job", callback_data: `cancel_tr_${tj.jobId}` },
+    {
+      text: "❌ Cancel Job",
+      callback_data: `cancel_tr_${tj.jobId}`,
+      style: "danger",
+    },
   ]);
 
   return { text, buttons };
@@ -566,7 +578,7 @@ async function processQueue() {
         `🚨 <b>Storage Full Alert!</b>\n\n` +
           `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
           `📦 Space Needed: <b>~${neededGB} GB</b> (Main HD)\n\n` +
-          `${summary}\n\n` +
+          `<blockquote>${summary}</blockquote>\n` +
           `👉 Kotha B2 account add cheyyadaniki <b>/addb2</b> click chey.`
       );
       isProcessing = false;
@@ -593,10 +605,10 @@ async function processQueue() {
     if (gh.ok) {
       await sendMsg(
         job.chatId,
-        `🚀 <b>Auto-Routed & Downloading!</b>\n` +
-          `🎬 <b>${esc(job.movieTitle)}</b>\n` +
+        `🚀 <b>Auto-Routed &amp; Downloading!</b>\n` +
+          `<blockquote>🎬 <b>${esc(job.movieTitle)}</b>\n` +
           `☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n` +
-          `📊 Live Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b>\n` +
+          `📊 Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b></blockquote>\n` +
           `⏳ Download avvagane audio tracks menu chupistha...`
       );
     } else {
@@ -615,43 +627,46 @@ async function processQueue() {
 
 // --- UI Templates ---
 const MAIN_MENU_TEXT =
-  "🎬 <b>JJ Audio & Smart B2 Bot Ready!</b>\n\nKindha unna option select chey:";
+  "🎬 <b>JJ Audio &amp; Smart B2 Bot</b>\n" +
+  "<blockquote>⚡ Fast Audio Extractor • Smart B2 Uploader • Live Track Editor</blockquote>\n" +
+  "Kindha unna option select chey:";
+
 const MAIN_MENU_BTN = [
-  [{ text: "🎧 Extract Audio (File / Magnet / Link)", callback_data: "mode_extract" }],
-  [{ text: "☁️ Upload Movie to B2 (Auto-Route)", callback_data: "mode_b2" }],
-  [{ text: "🎛 Edit B2 Movie Audio (Add / Rename)", callback_data: "mode_edit_b2" }],
+  [{ text: "🎧 Extract Audio (File / Magnet / Link)", callback_data: "mode_extract", style: "primary" }],
+  [{ text: "☁️ Upload Movie to B2 (Auto-Route)", callback_data: "mode_b2", style: "success" }],
+  [{ text: "🎛 Edit B2 Movie Audio (Add / Rename)", callback_data: "mode_edit_b2", style: "primary" }],
   [{ text: "🎵 Upload Audio to B2 (Direct)", callback_data: "mode_b2_audio" }],
   [
     { text: "📊 B2 Storage", callback_data: "check_storage" },
     { text: "📋 Queue Status", callback_data: "check_queue" },
   ],
   [
-    { text: "➕ Add B2", callback_data: "add_b2" },
-    { text: "🗑 Manage B2", callback_data: "manage_b2" },
+    { text: "➕ Add B2", callback_data: "add_b2", style: "success" },
+    { text: "🗑 Manage B2", callback_data: "manage_b2", style: "danger" },
   ],
 ];
 
-const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "cancel_extract" }]];
+const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "cancel_extract", style: "danger" }]];
 
 const ADD_B2_STEP1_TEXT =
   "➕ <b>Add New Backblaze B2 Account (Step 1/3)</b>\n\n" +
   "1️⃣ Mundhu nee <b>Key ID</b> pampu:\n" +
-  "<i>(Auto-delete avuthundi & encrypted ga save avuthundi)</i>";
+  "<i>(Auto-delete avuthundi &amp; encrypted ga save avuthundi)</i>";
 
 function getManageB2UI() {
   if (!b2Accounts.length) {
     return {
       text: "📭 <b>No B2 Accounts Connected.</b>\n\nAccount add cheyyadaniki <b>➕ Add B2</b> click chey.",
       buttons: [
-        [{ text: "➕ Add B2", callback_data: "add_b2" }],
+        [{ text: "➕ Add B2", callback_data: "add_b2", style: "success" }],
         [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
       ],
     };
   }
   const buttons = b2Accounts.map((a, idx) => [
-    { text: `🗑 Delete ${a.name} (${a.bucket})`, callback_data: `ask_del_b2_${idx}` },
+    { text: `🗑 Delete ${a.name} (${a.bucket})`, callback_data: `ask_del_b2_${idx}`, style: "danger" },
   ]);
-  buttons.push([{ text: "➕ Add New B2", callback_data: "add_b2" }]);
+  buttons.push([{ text: "➕ Add New B2", callback_data: "add_b2", style: "success" }]);
   buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
   return {
     text: `⚙️ <b>Manage B2 Accounts (${b2Accounts.length})</b>\n\nDelete cheyyalsina account click chey:`,
@@ -762,12 +777,12 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         if (!b2Accounts.length) await loadB2Accounts();
         if (!b2Accounts.length) {
           return editMsg(chatId, msgId, "❌ No B2 accounts connected yet.", [
-            [{ text: "➕ Add B2", callback_data: "add_b2" }],
+            [{ text: "➕ Add B2", callback_data: "add_b2", style: "success" }],
             [{ text: "⬅️ Back", callback_data: "cancel" }],
           ]);
         }
         const buttons = b2Accounts.map((a, idx) => [
-          { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `eb2_b_${idx}` },
+          { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `eb2_b_${idx}`, style: "primary" },
         ]);
         buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
         return editMsg(
@@ -834,8 +849,8 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           chatId,
           msgId,
           `🚀 <b>Starting B2 Movie Audio Editor...</b>\n` +
-            `🎬 <b>${esc(file.name)}</b> (${file.sizeGB} GB)\n` +
-            `🪣 Bucket: <code>${esc(acc.bucket)}</code>\n\n` +
+            `<blockquote>🎬 <b>${esc(file.name)}</b> (${file.sizeGB} GB)\n` +
+            `🪣 Bucket: <code>${esc(acc.bucket)}</code></blockquote>\n` +
             `⏳ B2 nunchi download chesi existing audios scan chestunna...`
         );
 
@@ -866,10 +881,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `⚠️ <b>Delete Confirmation</b>\n\nEe audio track ni remove cheyyala?\n🎧 <b>Track ${idx + 1}:</b> ${esc(tr?.lang)} (${esc(tr?.desc)})`,
+          `⚠️ <b>Delete Confirmation</b>\n\nEe audio track ni remove cheyyala?\n<blockquote>🎧 <b>Track ${idx + 1}:</b> ${esc(tr?.lang)} (${esc(tr?.desc)})</blockquote>`,
           [
             [
-              { text: "✅ Yes, Remove", callback_data: `do_rm_tr_${jobId}_${idx}` },
+              { text: "✅ Yes, Remove", callback_data: `do_rm_tr_${jobId}_${idx}`, style: "danger" },
               { text: "↩️ Cancel", callback_data: `back_tr_${jobId}` },
             ],
           ]
@@ -907,7 +922,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           `⚠️ <b>Delete Confirmation</b>\n\nAdd chesina <b>${tj.extraAudioIds.length} new audio(s)</b> ni clear cheyyala?`,
           [
             [
-              { text: "✅ Yes, Clear All", callback_data: `do_clr_ext_${jobId}` },
+              { text: "✅ Yes, Clear All", callback_data: `do_clr_ext_${jobId}`, style: "danger" },
               { text: "↩️ Cancel", callback_data: `back_tr_${jobId}` },
             ],
           ]
@@ -942,9 +957,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `✅ <b>Confirmed!</b>\n🎬 <b>${esc(tj.movieTitle)}</b>\n` +
-            `🎧 Kept Original: <b>${tj.keepIndices.length}</b> • Added New: <b>${tj.extraAudioIds.length}</b>\n\n` +
-            `⚙️ Remuxing, Filename update & B2 upload started...`
+          `✅ <b>Confirmed!</b>\n` +
+            `<blockquote>🎬 <b>${esc(tj.movieTitle)}</b>\n` +
+            `🎧 Kept Original: <b>${tj.keepIndices.length}</b> • Added New: <b>${tj.extraAudioIds.length}</b></blockquote>\n` +
+            `⚙️ Remuxing, Filename update &amp; B2 upload started...`
         );
       }
 
@@ -964,7 +980,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (data === "stop_all") {
-        await editMsg(chatId, msgId, "⏳ <b>Stopping running jobs & clearing queue...</b>");
+        await editMsg(chatId, msgId, "⏳ <b>Stopping running jobs &amp; clearing queue...</b>");
         return cancelAllJobs(chatId, msgId);
       }
 
@@ -986,10 +1002,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `⚠️ <b>Delete Confirmation</b>\n\n<b>${acc.name}</b> (<code>${esc(acc.bucket)}</code>) account ni delete cheyyala?`,
+          `⚠️ <b>Delete Confirmation</b>\n\n<blockquote><b>${acc.name}</b> (<code>${esc(acc.bucket)}</code>)</blockquote>\nEe B2 account ni delete cheyyala?`,
           [
             [
-              { text: "✅ Yes, Delete", callback_data: `do_del_b2_${idx}` },
+              { text: "✅ Yes, Delete", callback_data: `do_del_b2_${idx}`, style: "danger" },
               { text: "↩️ Cancel", callback_data: "manage_b2" },
             ],
           ]
@@ -1011,23 +1027,23 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         if (!b2Accounts.length) await loadB2Accounts();
         if (!b2Accounts.length) {
           return editMsg(chatId, msgId, "❌ No B2 accounts connected yet.", [
-            [{ text: "➕ Add B2", callback_data: "add_b2" }],
+            [{ text: "➕ Add B2", callback_data: "add_b2", style: "success" }],
             [{ text: "⬅️ Back", callback_data: "cancel" }],
           ]);
         }
         await editMsg(chatId, msgId, "⏳ <b>Checking live B2 storage...</b>");
         const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
         const lines = statuses.map((a) => {
-          if (!a.ok) return `• <b>${a.name}</b>: ❌ ${esc(a.error)}`;
+          if (!a.ok) return `🔴 <b>${a.name}</b>: ❌ ${esc(a.error)}`;
           const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
           return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB} GB</b> | Free: <b>${a.freeGB} GB</b>`;
         });
         return editMsg(
           chatId,
           msgId,
-          `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
+          `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n<blockquote>${lines.join("\n\n")}</blockquote>`,
           [
-            [{ text: "🔄 Refresh", callback_data: "check_storage" }],
+            [{ text: "🔄 Refresh", callback_data: "check_storage", style: "primary" }],
             [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
           ]
         );
@@ -1041,11 +1057,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `📋 <b>Upload Queue Status</b>\n\n${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}`,
+          `📋 <b>Upload Queue Status</b>\n\n<blockquote>${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}</blockquote>`,
           [
-            [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all" }],
+            [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all", style: "danger" }],
             [
-              { text: "🔄 Refresh", callback_data: "check_queue" },
+              { text: "🔄 Refresh", callback_data: "check_queue", style: "primary" },
               { text: "⬅️ Main Menu", callback_data: "cancel" },
             ],
           ]
@@ -1063,7 +1079,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie (Video) file forward chey (up to 4 GB).\n\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
+          "☁️ <b>Smart B2 Upload Mode ON!</b>\n<blockquote>Movie (Video) file forward chey (up to 4 GB).</blockquote>\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
           [[{ text: "⬅️ Back", callback_data: "cancel" }]]
         );
       }
@@ -1072,12 +1088,12 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         if (!b2Accounts.length) await loadB2Accounts();
         if (!b2Accounts.length) {
           return editMsg(chatId, msgId, "❌ No B2 accounts connected yet.", [
-            [{ text: "➕ Add B2", callback_data: "add_b2" }],
+            [{ text: "➕ Add B2", callback_data: "add_b2", style: "success" }],
             [{ text: "⬅️ Back", callback_data: "cancel" }],
           ]);
         }
         const buttons = b2Accounts.map((a, idx) => [
-          { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `pick_aud_b2_${idx}` },
+          { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `pick_aud_b2_${idx}`, style: "primary" },
         ]);
         buttons.push([{ text: "⬅️ Back", callback_data: "cancel" }]);
         return editMsg(
@@ -1122,7 +1138,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     }
 
     if (text === "/cancel") {
-      const waitMsg = await sendMsg(chatId, "⏳ <b>Stopping running jobs & clearing queue...</b>");
+      const waitMsg = await sendMsg(chatId, "⏳ <b>Stopping running jobs &amp; clearing queue...</b>");
       return cancelAllJobs(chatId, waitMsg?.result?.message_id);
     }
 
@@ -1142,7 +1158,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (text === "/b2") {
       const sent = await sendMsg(
         chatId,
-        "☁️ <b>Smart B2 Upload Mode ON!</b>\nMovie (Video) file forward chey (up to 4 GB).\n\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
+        "☁️ <b>Smart B2 Upload Mode ON!</b>\n<blockquote>Movie (Video) file forward chey (up to 4 GB).</blockquote>\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
         [[{ text: "⬅️ Back", callback_data: "cancel" }]]
       );
       userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
@@ -1155,7 +1171,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
       }
       const buttons = b2Accounts.map((a, idx) => [
-        { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `eb2_b_${idx}` },
+        { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `eb2_b_${idx}`, style: "primary" },
       ]);
       buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
       return sendMsg(
@@ -1171,7 +1187,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
       }
       const buttons = b2Accounts.map((a, idx) => [
-        { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `pick_aud_b2_${idx}` },
+        { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `pick_aud_b2_${idx}`, style: "primary" },
       ]);
       buttons.push([{ text: "⬅️ Back", callback_data: "cancel" }]);
       return sendMsg(
@@ -1189,16 +1205,16 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       const wait = await sendMsg(chatId, "⏳ <b>Checking live B2 storage...</b>");
       const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
       const lines = statuses.map((a) => {
-        if (!a.ok) return `• <b>${a.name}</b>: ❌ ${esc(a.error)}`;
+        if (!a.ok) return `🔴 <b>${a.name}</b>: ❌ ${esc(a.error)}`;
         const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
         return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB} GB</b> | Free: <b>${a.freeGB} GB</b>`;
       });
       return editMsg(
         chatId,
         wait?.result?.message_id,
-        `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n${lines.join("\n\n")}`,
+        `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n<blockquote>${lines.join("\n\n")}</blockquote>`,
         [
-          [{ text: "🔄 Refresh", callback_data: "check_storage" }],
+          [{ text: "🔄 Refresh", callback_data: "check_storage", style: "primary" }],
           [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
         ]
       );
@@ -1211,11 +1227,11 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         : "Queue empty.";
       return sendMsg(
         chatId,
-        `📋 <b>Upload Queue Status</b>\n\n${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}`,
+        `📋 <b>Upload Queue Status</b>\n\n<blockquote>${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}</blockquote>`,
         [
-          [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all" }],
+          [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all", style: "danger" }],
           [
-            { text: "🔄 Refresh", callback_data: "check_queue" },
+            { text: "🔄 Refresh", callback_data: "check_queue", style: "primary" },
             { text: "⬅️ Main Menu", callback_data: "cancel" },
           ],
         ]
@@ -1233,9 +1249,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         chatId,
         state,
         "➕ <b>Add New Backblaze B2 Account (Step 2/3)</b>\n\n" +
-          "✅ Key ID saved!\n" +
+          "🟢 Key ID saved!\n" +
           "2️⃣ Ippudu nee <b>Application Key</b> pampu:",
-        [[{ text: "❌ Cancel", callback_data: "cancel" }]]
+        [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
       );
     }
 
@@ -1247,10 +1263,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         chatId,
         state,
         "➕ <b>Add New Backblaze B2 Account (Step 3/3)</b>\n\n" +
-          "✅ Key ID saved!\n" +
-          "✅ Application Key saved!\n" +
+          "🟢 Key ID saved!\n" +
+          "🟢 Application Key saved!\n" +
           "3️⃣ Final ga nee <b>Bucket Name</b> pampu:",
-        [[{ text: "❌ Cancel", callback_data: "cancel" }]]
+        [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
       );
     }
 
@@ -1271,7 +1287,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           chatId,
           state,
           `❌ <b>Verification Failed:</b> ${esc(check.error)}\n\n` +
-            "Keys & Bucket name check chesi malli <b>Step 1/3 (Key ID)</b> nunchi pampu:",
+            "Keys &amp; Bucket name check chesi malli <b>Step 1/3 (Key ID)</b> nunchi pampu:",
           [[{ text: "⬅️ Back", callback_data: "cancel" }]]
         );
       }
@@ -1283,10 +1299,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return updateOrSend(
         chatId,
         state,
-        `✅ <b>${newAcc.name} Connected & Saved!</b>\n\n` +
-          `🪣 Bucket: <code>${esc(newAcc.bucket)}</code>\n` +
+        `✅ <b>${newAcc.name} Connected &amp; Saved!</b>\n\n` +
+          `<blockquote>🪣 Bucket: <code>${esc(newAcc.bucket)}</code>\n` +
           `📊 Used: <b>${check.usedGB} GB</b> | Free: <b>${check.freeGB} GB</b>\n` +
-          `🔒 Keys encrypted & messages deleted.`,
+          `🔒 Keys encrypted &amp; messages deleted.</blockquote>`,
         MAIN_MENU_BTN
       );
     }
@@ -1318,7 +1334,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         await updateOrSend(
           chatId,
           state,
-          `⏳ <b>Audio Extraction started...</b>\n🎬 ${esc(movieTitle)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code>`,
+          `⏳ <b>Audio Extraction started...</b>\n<blockquote>🎬 ${esc(movieTitle)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code></blockquote>`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
@@ -1340,7 +1356,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         const acc = state.acc;
         await sendMsg(
           chatId,
-          `⏳ <b>Starting Direct Audio Upload...</b>\n🎵 ${esc(fileName)}\n🪣 <code>${esc(acc.bucket)}</code>`
+          `⏳ <b>Starting Direct Audio Upload...</b>\n<blockquote>🎵 ${esc(fileName)}\n🪣 <code>${esc(acc.bucket)}</code></blockquote>`
         );
         const gh = await triggerWorkflow(B2_AUDIO_WORKFLOW, {
           chat_id: String(chatId),
@@ -1390,7 +1406,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         await updateOrSend(
           chatId,
           state,
-          `🚀 <b>Magnet Audio Extraction started...</b>\n🎬 ${esc(magnetInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code>`,
+          `🚀 <b>Magnet Audio Extraction started...</b>\n<blockquote>🎬 ${esc(magnetInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code></blockquote>`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
@@ -1425,7 +1441,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         await updateOrSend(
           chatId,
           state,
-          `⚡ <b>16x Direct Link Audio Extraction started...</b>\n🎬 ${esc(directInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code>`,
+          `⚡ <b>16x Direct Link Audio Extraction started...</b>\n<blockquote>🎬 ${esc(directInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code></blockquote>`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
