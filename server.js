@@ -12,6 +12,7 @@ const GITHUB_REPO = process.env.GITHUB_REPO;
 const EXTRACT_WORKFLOW = process.env.WORKFLOW_FILE || "extract-audio.yml";
 const B2_WORKFLOW = "upload-b2.yml";
 const B2_AUDIO_WORKFLOW = "upload-b2-audio.yml";
+const B2_EDIT_AUDIO_WORKFLOW = "edit-b2-audio.yml";
 const ADMIN_ID = process.env.ADMIN_ID;
 const B2_LIMIT_GB = 9.8;
 const ACCOUNTS_FILE = ".b2_accounts.enc";
@@ -26,6 +27,7 @@ let b2Accounts = [];
 let accountsSha = null;
 
 const AUDIO_EXT_REGEX = /\.(mp3|m4a|aac|ac3|eac3|dts|opus|flac|wav|mka|ogg)$/i;
+const VIDEO_EXT_REGEX = /\.(mkv|mp4|avi|mov|m4v|webm|ts)$/i;
 
 const EXTRACT_FILTERS = {
   all: "All Tracks",
@@ -245,6 +247,90 @@ async function checkAccountStorage(acc) {
   }
 }
 
+// --- List Movie Files Inside a B2 Bucket ---
+async function listBucketMovies(acc) {
+  try {
+    const authStr = Buffer.from(`${acc.keyId}:${acc.appKey}`).toString("base64");
+    const authRes = await fetch("https://api.backblazeb2.com/b2api/v2/b2_authorize_account", {
+      headers: { Authorization: `Basic ${authStr}` },
+    });
+    if (!authRes.ok) return { ok: false, error: "Auth Failed" };
+    const auth = await authRes.json();
+
+    const bRes = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_buckets`, {
+      method: "POST",
+      headers: { Authorization: auth.authorizationToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ accountId: auth.accountId, bucketName: acc.bucket }),
+    });
+    const bData = await bRes.json();
+    const bucketObj = bData.buckets?.[0];
+    if (!bucketObj) return { ok: false, error: "Bucket Not Found" };
+
+    const files = [];
+    let nextFileName = null;
+    do {
+      const fRes = await fetch(`${auth.apiUrl}/b2api/v2/b2_list_file_names`, {
+        method: "POST",
+        headers: { Authorization: auth.authorizationToken, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          bucketId: bucketObj.bucketId,
+          maxFileCount: 1000,
+          ...(nextFileName ? { startFileName: nextFileName } : {}),
+        }),
+      });
+      const fData = await fRes.json();
+      for (const f of fData.files || []) {
+        if (VIDEO_EXT_REGEX.test(f.fileName || "")) {
+          files.push({
+            name: f.fileName,
+            sizeBytes: f.contentLength || 0,
+            sizeGB: Number(((f.contentLength || 0) / 1024 ** 3).toFixed(2)),
+          });
+        }
+      }
+      nextFileName = fData.nextFileName || null;
+    } while (nextFileName);
+
+    return { ok: true, files };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+function buildB2MovieListUI(acc, files, page = 0) {
+  const PAGE_SIZE = 8;
+  const totalPages = Math.max(1, Math.ceil(files.length / PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, totalPages - 1));
+  const start = safePage * PAGE_SIZE;
+  const slice = files.slice(start, start + PAGE_SIZE);
+
+  const buttons = slice.map((f, i) => {
+    const idx = start + i;
+    const base = f.name.split("/").pop();
+    const shortName = base.length > 42 ? base.slice(0, 39) + "..." : base;
+    return [{ text: `🎬 ${shortName} (${f.sizeGB} GB)`, callback_data: `eb2_m_${idx}` }];
+  });
+
+  const navRow = [];
+  if (safePage > 0) navRow.push({ text: "⬅️ Prev", callback_data: `eb2_p_${safePage - 1}` });
+  if (safePage < totalPages - 1) navRow.push({ text: "Next ➡️", callback_data: `eb2_p_${safePage + 1}` });
+  if (navRow.length) buttons.push(navRow);
+
+  buttons.push([
+    { text: "🪣 Buckets", callback_data: "mode_edit_b2" },
+    { text: "⬅️ Main Menu", callback_data: "cancel" },
+  ]);
+
+  return {
+    text:
+      `🎛 <b>Edit Audio on B2 Movie</b>\n` +
+      `🪣 Bucket: <b>${acc.name}</b> (<code>${esc(acc.bucket)}</code>)\n` +
+      `📄 Movies: <b>${files.length}</b> (Page ${safePage + 1}/${totalPages})\n\n` +
+      `Kotha audio add/edit cheyyalsina movie select chey:`,
+    buttons,
+  };
+}
+
 // --- Telegram Helpers ---
 async function tgCall(method, payload) {
   const res = await fetch(`${TG_API}/${method}`, {
@@ -389,9 +475,9 @@ function buildTrackMenuUI(tj) {
   const extraCount = tj.extraAudioIds.length;
 
   let text =
-    `🎧 <b>Audio Track Manager</b>\n` +
+    `🎧 <b>Audio Track Manager${tj.isB2Edit ? " (B2 Edit)" : ""}</b>\n` +
     `🎬 <b>${esc(tj.movieTitle)}</b>\n\n` +
-    `Original tracks (${keptCount}/${tj.tracks.length} kept):\n`;
+    `Existing tracks (${keptCount}/${tj.tracks.length} kept):\n`;
 
   tj.tracks.forEach((tr) => {
     const isKept = tj.keepIndices.includes(tr.index);
@@ -400,14 +486,14 @@ function buildTrackMenuUI(tj) {
   });
 
   if (extraCount > 0) {
-    text += `\n➕ <b>Added Extra Audios (${extraCount}):</b>\n`;
+    text += `\n➕ <b>Added New Audios (${extraCount}):</b>\n`;
     tj.extraAudioNames.forEach((n, i) => {
       text += `   ${i + 1}. ${esc(n)}\n`;
     });
   }
 
   text +=
-    `\n💡 <i>Track click chesi remove/restore chey. Extra audio add cheyyalante direct ga ee chat lo audio file(s) forward chey!</i>`;
+    `\n💡 <i>Kotha audio add cheyyalante direct ga ee chat lo audio file(s) forward chey — ventane list lo add avuthundi! File name lo kuda audio auto-update avuthundi.</i>`;
 
   const buttons = tj.tracks.map((tr) => {
     const isKept = tj.keepIndices.includes(tr.index);
@@ -426,14 +512,17 @@ function buildTrackMenuUI(tj) {
   if (extraCount > 0) {
     buttons.push([
       {
-        text: `🗑 Clear Extra Audios (${extraCount})`,
+        text: `🗑 Clear New Audios (${extraCount})`,
         callback_data: `ask_clr_ext_${tj.jobId}`,
       },
     ]);
   }
 
   buttons.push([
-    { text: "🚀 Confirm & Upload to B2", callback_data: `confirm_tr_${tj.jobId}` },
+    {
+      text: tj.isB2Edit ? "🚀 Confirm & Update B2" : "🚀 Confirm & Upload to B2",
+      callback_data: `confirm_tr_${tj.jobId}`,
+    },
     { text: "❌ Cancel Job", callback_data: `cancel_tr_${tj.jobId}` },
   ]);
 
@@ -458,7 +547,7 @@ async function processQueue() {
     }
 
     const hdGB = job.fileSize / 1024 ** 3;
-    const neededGB = Number((hdGB * 1.45).toFixed(2));
+    const neededGB = Number((hdGB * 1.05).toFixed(2));
 
     const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
     const selected = statuses.find((a) => a.ok && a.freeGB >= neededGB);
@@ -476,7 +565,7 @@ async function processQueue() {
         job.chatId,
         `🚨 <b>Storage Full Alert!</b>\n\n` +
           `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
-          `📦 Space Needed: <b>~${neededGB} GB</b> (HD + 480p)\n\n` +
+          `📦 Space Needed: <b>~${neededGB} GB</b> (Main HD)\n\n` +
           `${summary}\n\n` +
           `👉 Kotha B2 account add cheyyadaniki <b>/addb2</b> click chey.`
       );
@@ -530,6 +619,7 @@ const MAIN_MENU_TEXT =
 const MAIN_MENU_BTN = [
   [{ text: "🎧 Extract Audio (File / Magnet / Link)", callback_data: "mode_extract" }],
   [{ text: "☁️ Upload Movie to B2 (Auto-Route)", callback_data: "mode_b2" }],
+  [{ text: "🎛 Edit B2 Movie Audio (Add / Rename)", callback_data: "mode_edit_b2" }],
   [{ text: "🎵 Upload Audio to B2 (Direct)", callback_data: "mode_b2_audio" }],
   [
     { text: "📊 B2 Storage", callback_data: "check_storage" },
@@ -576,7 +666,7 @@ app.get("/", (req, res) => {
 
 app.post(`/track-select/${BOT_TOKEN}`, async (req, res) => {
   try {
-    const { job_id, chat_id, movie_title, tracks } = req.body;
+    const { job_id, chat_id, movie_title, tracks, is_b2_edit } = req.body;
     const tj = {
       jobId: job_id,
       chatId: Number(chat_id),
@@ -585,6 +675,7 @@ app.post(`/track-select/${BOT_TOKEN}`, async (req, res) => {
       keepIndices: (tracks || []).map((t) => t.index),
       extraAudioIds: [],
       extraAudioNames: [],
+      isB2Edit: Boolean(is_b2_edit),
       status: "waiting",
       promptMsgId: null,
     };
@@ -634,6 +725,14 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return answerCallback(cb.id, "❌ Access denied.");
       }
 
+      if (data.startsWith("confirm_tr_")) {
+        const jobId = data.replace("confirm_tr_", "");
+        const tj = activeTrackJobs.get(jobId);
+        if (tj && tj.keepIndices.length === 0 && tj.extraAudioIds.length === 0) {
+          return answerCallback(cb.id, "⚠️ At least 1 audio track select chey!");
+        }
+      }
+
       await answerCallback(cb.id);
 
       // --- Select Audio Filter in Extract Mode ---
@@ -656,6 +755,105 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           `🛑 <b>Extraction Cancelled!</b>\n• Stopped GitHub Job(s): <b>${stopped}</b>\n\n` + MAIN_MENU_TEXT,
           MAIN_MENU_BTN
         );
+      }
+
+      // --- Edit Existing B2 Movie Audio Flow ---
+      if (data === "mode_edit_b2") {
+        if (!b2Accounts.length) await loadB2Accounts();
+        if (!b2Accounts.length) {
+          return editMsg(chatId, msgId, "❌ No B2 accounts connected yet.", [
+            [{ text: "➕ Add B2", callback_data: "add_b2" }],
+            [{ text: "⬅️ Back", callback_data: "cancel" }],
+          ]);
+        }
+        const buttons = b2Accounts.map((a, idx) => [
+          { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `eb2_b_${idx}` },
+        ]);
+        buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
+        return editMsg(
+          chatId,
+          msgId,
+          "🎛 <b>Edit Audio on Existing B2 Movie</b>\n\nMovie e B2 bucket lo undo select chey:",
+          buttons
+        );
+      }
+
+      if (data.startsWith("eb2_b_")) {
+        const idx = parseInt(data.replace("eb2_b_", ""), 10);
+        const acc = b2Accounts[idx];
+        if (!acc) return editMsg(chatId, msgId, "⚠️ Account not found.", MAIN_MENU_BTN);
+
+        await editMsg(chatId, msgId, `⏳ <b>Loading movies from ${acc.name} (${esc(acc.bucket)})...</b>`);
+        const resList = await listBucketMovies(acc);
+        if (!resList.ok) {
+          return editMsg(chatId, msgId, `❌ <b>Error:</b> ${esc(resList.error)}`, [
+            [{ text: "⬅️ Back", callback_data: "mode_edit_b2" }],
+          ]);
+        }
+        if (!resList.files.length) {
+          return editMsg(chatId, msgId, `📭 <b>${esc(acc.bucket)}</b> lo video files emi levu.`, [
+            [{ text: "⬅️ Back", callback_data: "mode_edit_b2" }],
+          ]);
+        }
+
+        userState.set(chatId, {
+          mode: "edit_b2_pick_movie",
+          acc,
+          files: resList.files,
+          page: 0,
+          promptMsgId: msgId,
+        });
+        const ui = buildB2MovieListUI(acc, resList.files, 0);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data.startsWith("eb2_p_")) {
+        const page = parseInt(data.replace("eb2_p_", ""), 10);
+        const st = userState.get(chatId);
+        if (!st || st.mode !== "edit_b2_pick_movie") {
+          return editMsg(chatId, msgId, "⚠️ Session expired. Malli /editb2 select chey.", MAIN_MENU_BTN);
+        }
+        st.page = page;
+        const ui = buildB2MovieListUI(st.acc, st.files, page);
+        return editMsg(chatId, msgId, ui.text, ui.buttons);
+      }
+
+      if (data.startsWith("eb2_m_")) {
+        const fileIdx = parseInt(data.replace("eb2_m_", ""), 10);
+        const st = userState.get(chatId);
+        if (!st || st.mode !== "edit_b2_pick_movie" || !st.files?.[fileIdx]) {
+          return editMsg(chatId, msgId, "⚠️ Session expired. Malli /editb2 select chey.", MAIN_MENU_BTN);
+        }
+
+        const file = st.files[fileIdx];
+        const acc = st.acc;
+        const baseUrl = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
+        const jobId = crypto.randomBytes(4).toString("hex");
+
+        await editMsg(
+          chatId,
+          msgId,
+          `🚀 <b>Starting B2 Movie Audio Editor...</b>\n` +
+            `🎬 <b>${esc(file.name)}</b> (${file.sizeGB} GB)\n` +
+            `🪣 Bucket: <code>${esc(acc.bucket)}</code>\n\n` +
+            `⏳ B2 nunchi download chesi existing audios scan chestunna...`
+        );
+
+        const gh = await triggerWorkflow(B2_EDIT_AUDIO_WORKFLOW, {
+          job_id: jobId,
+          chat_id: String(chatId),
+          b2_file_name: file.name,
+          b2_key_id: acc.keyId,
+          b2_app_key: acc.appKey,
+          b2_bucket: acc.bucket,
+          bot_base_url: baseUrl,
+        });
+
+        userState.delete(chatId);
+        if (!gh.ok) {
+          return editMsg(chatId, msgId, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`, MAIN_MENU_BTN);
+        }
+        return;
       }
 
       // --- Interactive Audio Track Manager Callbacks ---
@@ -706,7 +904,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `⚠️ <b>Delete Confirmation</b>\n\nAdd chesina <b>${tj.extraAudioIds.length} extra audio(s)</b> ni clear cheyyala?`,
+          `⚠️ <b>Delete Confirmation</b>\n\nAdd chesina <b>${tj.extraAudioIds.length} new audio(s)</b> ni clear cheyyala?`,
           [
             [
               { text: "✅ Yes, Clear All", callback_data: `do_clr_ext_${jobId}` },
@@ -738,17 +936,15 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         const jobId = data.replace("confirm_tr_", "");
         const tj = activeTrackJobs.get(jobId);
         if (!tj) return editMsg(chatId, msgId, "⚠️ Track session expired.");
-        if (tj.keepIndices.length === 0 && tj.extraAudioIds.length === 0) {
-          return answerCallback(cb.id, "⚠️ At least 1 audio track select chey!");
-        }
         tj.status = "confirmed";
         userState.delete(chatId);
+        setTimeout(() => activeTrackJobs.delete(jobId), 60000);
         return editMsg(
           chatId,
           msgId,
           `✅ <b>Confirmed!</b>\n🎬 <b>${esc(tj.movieTitle)}</b>\n` +
-            `🎧 Kept Original: <b>${tj.keepIndices.length}</b> • Added Extra: <b>${tj.extraAudioIds.length}</b>\n\n` +
-            `⚙️ Remuxing & Uploading to B2 started...`
+            `🎧 Kept Original: <b>${tj.keepIndices.length}</b> • Added New: <b>${tj.extraAudioIds.length}</b>\n\n` +
+            `⚙️ Remuxing, Filename update & B2 upload started...`
         );
       }
 
@@ -757,6 +953,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         const tj = activeTrackJobs.get(jobId);
         if (tj) tj.status = "cancelled";
         userState.delete(chatId);
+        setTimeout(() => activeTrackJobs.delete(jobId), 60000);
         return editMsg(chatId, msgId, "🛑 <b>Job Cancelled!</b>\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
       }
 
@@ -950,6 +1147,22 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       );
       userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
       return;
+    }
+
+    if (text === "/editb2") {
+      if (!b2Accounts.length) await loadB2Accounts();
+      if (!b2Accounts.length) {
+        return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
+      }
+      const buttons = b2Accounts.map((a, idx) => [
+        { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `eb2_b_${idx}` },
+      ]);
+      buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
+      return sendMsg(
+        chatId,
+        "🎛 <b>Edit Audio on Existing B2 Movie</b>\n\nMovie e B2 bucket lo undo select chey:",
+        buttons
+      );
     }
 
     if (text === "/b2audio") {
@@ -1168,7 +1381,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
     }
 
-    // --- Magnet Link Handling (Check BEFORE Direct URL so tracker http links don't clash) ---
+    // --- Magnet Link Handling ---
     const rawBody = msg.text || msg.caption || "";
     const magnetInfo = extractMagnetInfo(rawBody);
     if (magnetInfo) {
