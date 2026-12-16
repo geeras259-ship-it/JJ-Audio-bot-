@@ -558,11 +558,14 @@ async function processQueue() {
       return processQueue();
     }
 
-    const hdGB = job.fileSize / 1024 ** 3;
-    const neededGB = Number((hdGB * 1.05).toFixed(2));
+    const isMagnet = Boolean(job.magnetLink);
+    const hdGB = (job.fileSize || 0) / 1024 ** 3;
+    const neededGB = isMagnet ? 0.5 : Number((hdGB * 1.05).toFixed(2));
 
     const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
-    const selected = statuses.find((a) => a.ok && a.freeGB >= neededGB);
+    const selected = isMagnet
+      ? statuses.filter((a) => a.ok && a.freeGB >= neededGB).sort((a, b) => b.freeGB - a.freeGB)[0]
+      : statuses.find((a) => a.ok && a.freeGB >= neededGB);
 
     if (!selected) {
       const summary = statuses
@@ -577,7 +580,7 @@ async function processQueue() {
         job.chatId,
         `🚨 <b>Storage Full Alert!</b>\n\n` +
           `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
-          `📦 Space Needed: <b>~${neededGB} GB</b> (Main HD)\n\n` +
+          `📦 Space Needed: <b>${isMagnet ? "At least 0.5 GB free" : `~${neededGB} GB (Main HD)`}</b>\n\n` +
           `<blockquote>${summary}</blockquote>\n` +
           `👉 Kotha B2 account add cheyyadaniki <b>/addb2</b> click chey.`
       );
@@ -593,7 +596,8 @@ async function processQueue() {
     const gh = await triggerWorkflow(B2_WORKFLOW, {
       job_id: jobId,
       chat_id: String(job.chatId),
-      movie_msg_id: String(job.movieMsgId),
+      movie_msg_id: job.movieMsgId ? String(job.movieMsgId) : "",
+      magnet_link: job.magnetLink || "",
       movie_title: job.movieTitle,
       b2_key_id: selected.keyId,
       b2_app_key: selected.appKey,
@@ -603,10 +607,12 @@ async function processQueue() {
     });
 
     if (gh.ok) {
+      const srcTag = isMagnet ? "🧲 Magnet Link (Most Free Space Auto-Picked)" : "📁 Telegram File";
       await sendMsg(
         job.chatId,
         `🚀 <b>Auto-Routed &amp; Downloading!</b>\n` +
           `<blockquote>🎬 <b>${esc(job.movieTitle)}</b>\n` +
+          `📥 Source: <b>${srcTag}</b>\n` +
           `☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n` +
           `📊 Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b></blockquote>\n` +
           `⏳ Download avvagane audio tracks menu chupistha...`
@@ -633,7 +639,7 @@ const MAIN_MENU_TEXT =
 
 const MAIN_MENU_BTN = [
   [{ text: "🎧 Extract Audio (File / Magnet / Link)", callback_data: "mode_extract", style: "primary" }],
-  [{ text: "☁️ Upload Movie to B2 (Auto-Route)", callback_data: "mode_b2", style: "success" }],
+  [{ text: "☁️ Upload Movie to B2 (File / Magnet)", callback_data: "mode_b2", style: "success" }],
   [{ text: "🎛 Edit B2 Movie Audio (Add / Rename)", callback_data: "mode_edit_b2", style: "primary" }],
   [{ text: "🎵 Upload Audio to B2 (Direct)", callback_data: "mode_b2_audio" }],
   [
@@ -647,6 +653,11 @@ const MAIN_MENU_BTN = [
 ];
 
 const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "cancel_extract", style: "danger" }]];
+
+const B2_PROMPT_TEXT =
+  "☁️ <b>Smart B2 Upload Mode ON!</b>\n" +
+  "<blockquote>📁 <b>Movie File</b> (up to 4 GB) leda 🧲 <b>Magnet Link</b> pampu.</blockquote>\n" +
+  "<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu &amp; filename auto-update avuthundi!</i>";
 
 const ADD_B2_STEP1_TEXT =
   "➕ <b>Add New Backblaze B2 Account (Step 1/3)</b>\n\n" +
@@ -1052,7 +1063,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       if (data === "check_queue") {
         const activeTxt = currentJob ? `▶️ <b>Running:</b> ${esc(currentJob.movieTitle)}\n\n` : "💤 Currently idle.\n\n";
         const qList = jobQueue.length
-          ? jobQueue.map((j, i) => `${i + 1}. ${esc(j.movieTitle)}`).join("\n")
+          ? jobQueue.map((j, i) => `${i + 1}. ${j.magnetLink ? "🧲 " : ""}${esc(j.movieTitle)}`).join("\n")
           : "Queue empty.";
         return editMsg(
           chatId,
@@ -1076,12 +1087,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
 
       if (data === "mode_b2") {
         userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: msgId });
-        return editMsg(
-          chatId,
-          msgId,
-          "☁️ <b>Smart B2 Upload Mode ON!</b>\n<blockquote>Movie (Video) file forward chey (up to 4 GB).</blockquote>\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-        );
+        return editMsg(chatId, msgId, B2_PROMPT_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
       }
 
       if (data === "mode_b2_audio") {
@@ -1156,11 +1162,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     }
 
     if (text === "/b2") {
-      const sent = await sendMsg(
-        chatId,
-        "☁️ <b>Smart B2 Upload Mode ON!</b>\n<blockquote>Movie (Video) file forward chey (up to 4 GB).</blockquote>\n<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu!</i>",
-        [[{ text: "⬅️ Back", callback_data: "cancel" }]]
-      );
+      const sent = await sendMsg(chatId, B2_PROMPT_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
       userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
       return;
     }
@@ -1223,7 +1225,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (text === "/queue") {
       const activeTxt = currentJob ? `▶️ <b>Running:</b> ${esc(currentJob.movieTitle)}\n\n` : "💤 Currently idle.\n\n";
       const qList = jobQueue.length
-        ? jobQueue.map((j, i) => `${i + 1}. ${esc(j.movieTitle)}`).join("\n")
+        ? jobQueue.map((j, i) => `${i + 1}. ${j.magnetLink ? "🧲 " : ""}${esc(j.movieTitle)}`).join("\n")
         : "Queue empty.";
       return sendMsg(
         chatId,
@@ -1376,13 +1378,14 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         if (isAudioOnlyMedia(msg)) {
           return sendMsg(
             chatId,
-            "❌ <b>Idi Audio file!</b>\nMundhu <b>Movie (Video)</b> file forward chey. Direct audio upload cheyyalante <b>🎵 Upload Audio to B2</b> (/b2audio) vaadu."
+            "❌ <b>Idi Audio file!</b>\nMundhu <b>Movie (Video)</b> file leda <b>Magnet Link</b> pampu. Direct audio upload cheyyalante <b>🎵 Upload Audio to B2</b> (/b2audio) vaadu."
           );
         }
 
         jobQueue.push({
           chatId,
           movieMsgId: msgId,
+          magnetLink: "",
           movieTitle,
           fileSize,
         });
@@ -1424,10 +1427,28 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return;
       }
 
+      if (state?.mode === "b2_wait_movie") {
+        jobQueue.push({
+          chatId,
+          movieMsgId: "",
+          magnetLink: magnetInfo.magnetLink,
+          movieTitle: magnetInfo.title,
+          fileSize: 0,
+        });
+        const pos = jobQueue.length;
+        await sendMsg(
+          chatId,
+          `✅ <b>Magnet Added to B2 Queue (#${pos}):</b>\n<blockquote>🧲 ${esc(magnetInfo.title)}</blockquote>\n` +
+            `⏳ Download ayyaka audio tracks select chese menu vastundi.`
+        );
+        processQueue();
+        return;
+      }
+
       if (!state) {
         return sendMsg(
           chatId,
-          "⚠️ Magnet link extract cheyyalante mundhu <b>🎧 Extract Audio</b> (/extract) select chey:",
+          "⚠️ Magnet link use cheyyalante mundhu <b>🎧 Extract Audio</b> (/extract) leda <b>☁️ Upload Movie to B2</b> (/b2) select chey:",
           MAIN_MENU_BTN
         );
       }
