@@ -250,6 +250,16 @@ async function checkAccountStorage(acc) {
   }
 }
 
+// --- Best-Fit Fill-First Selector (Fills Partially Used Accounts to 10GB First, Avoids Empty Ones) ---
+async function pickBestFitAccount(neededGB) {
+  if (b2Accounts.length === 0) await loadB2Accounts();
+  const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
+  const candidates = statuses
+    .filter((a) => a.ok && a.freeGB >= neededGB)
+    .sort((a, b) => a.freeGB - b.freeGB); // Smallest freeGB (= highest usedGB) first!
+  return { selected: candidates[0] || null, statuses };
+}
+
 // --- List Movie Files Inside a B2 Bucket ---
 async function listBucketMovies(acc) {
   try {
@@ -540,7 +550,7 @@ function buildTrackMenuUI(tj) {
   return { text, buttons };
 }
 
-// --- Auto-Queue Processor ---
+// --- Auto-Queue Processor (Fill-First Best-Fit Routing) ---
 async function processQueue() {
   if (isProcessing || jobQueue.length === 0) return;
 
@@ -559,18 +569,15 @@ async function processQueue() {
 
     const isMagnet = Boolean(job.magnetLink);
     const hdGB = (job.fileSize || 0) / 1024 ** 3;
-    const neededGB = isMagnet ? 0.5 : Number((hdGB * 1.05).toFixed(2));
+    const neededGB = isMagnet ? 0.2 : Number((hdGB * 1.05).toFixed(2));
 
-    const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
-    const selected = isMagnet
-      ? statuses.filter((a) => a.ok && a.freeGB >= neededGB).sort((a, b) => b.freeGB - a.freeGB)[0]
-      : statuses.find((a) => a.ok && a.freeGB >= neededGB);
+    const { selected, statuses } = await pickBestFitAccount(neededGB);
 
     if (!selected) {
       const summary = statuses
         .map((a) =>
           a.ok
-            ? `• <b>${a.name}</b> (${esc(a.bucket)}): ${a.usedGB}/10 GB`
+            ? `• <b>${a.name}</b> (${esc(a.bucket)}): ${a.usedGB}/10 GB (${a.freeGB} GB free)`
             : `• <b>${a.name}</b>: ❌ ${esc(a.error)}`
         )
         .join("\n");
@@ -579,7 +586,7 @@ async function processQueue() {
         job.chatId,
         `🚨 <b>Storage Full Alert!</b>\n\n` +
           `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
-          `📦 Space Needed: <b>${isMagnet ? "At least 0.5 GB free" : `~${neededGB} GB (Main HD)`}</b>\n\n` +
+          `📦 Space Needed: <b>${isMagnet ? "No free space left" : `~${neededGB} GB (Main HD)`}</b>\n\n` +
           `<blockquote>${summary}</blockquote>\n` +
           `👉 Kotha B2 account add cheyyadaniki <b>/addb2</b> click chey.`
       );
@@ -592,28 +599,29 @@ async function processQueue() {
     const callbackUrl = baseUrl ? `${baseUrl}/job-done/${BOT_TOKEN}` : "";
     const jobId = crypto.randomBytes(4).toString("hex");
 
+    // For magnets, exact file size isn't known yet — workflow will ask /pick-b2-bucket right before upload
     const gh = await triggerWorkflow(B2_WORKFLOW, {
       job_id: jobId,
       chat_id: String(job.chatId),
       movie_msg_id: job.movieMsgId ? String(job.movieMsgId) : "",
       magnet_link: job.magnetLink || "",
       movie_title: job.movieTitle,
-      b2_key_id: selected.keyId,
-      b2_app_key: selected.appKey,
-      b2_bucket: selected.bucket,
+      b2_key_id: isMagnet ? "AUTO" : selected.keyId,
+      b2_app_key: isMagnet ? "AUTO" : selected.appKey,
+      b2_bucket: isMagnet ? "AUTO" : selected.bucket,
       bot_base_url: baseUrl,
       callback_url: callbackUrl,
     });
 
     if (gh.ok) {
-      const srcTag = isMagnet ? "🧲 Magnet Link (Most Free Space Auto-Picked)" : "📁 Telegram File";
+      const routeInfo = isMagnet
+        ? `📥 Source: <b>🧲 Magnet Link</b>\n☁️ Account: <b>Auto Best-Fit</b> <i>(Exact size tarvata partial-fill account pick chestundi)</i>`
+        : `📥 Source: <b>📁 Telegram File</b>\n☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n📊 Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b> <i>(Fill-First)</i>`;
+
       await sendMsg(
         job.chatId,
         `🚀 <b>Auto-Routed &amp; Downloading!</b>\n` +
-          `<blockquote>🎬 <b>${esc(job.movieTitle)}</b>\n` +
-          `📥 Source: <b>${srcTag}</b>\n` +
-          `☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n` +
-          `📊 Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b></blockquote>\n` +
+          `<blockquote>🎬 <b>${esc(job.movieTitle)}</b>\n${routeInfo}</blockquote>\n` +
           `⏳ Download avvagane audio tracks menu chupistha...`
       );
     } else {
@@ -655,7 +663,7 @@ const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "canc
 const B2_PROMPT_TEXT =
   "☁️ <b>Smart B2 Upload Mode ON!</b>\n" +
   "<blockquote>📁 <b>Movie File</b> (up to 4 GB) leda 🧲 <b>Magnet Link</b> pampu.</blockquote>\n" +
-  "<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu &amp; filename auto-update avuthundi!</i>";
+  "<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu &amp; 10 GB Fill-First account lo upload avuthundi!</i>";
 
 const ADD_B2_STEP1_TEXT =
   "➕ <b>Add New Backblaze B2 Account (Step 1/3)</b>\n\n" +
@@ -686,6 +694,33 @@ function getManageB2UI() {
 // --- Routes ---
 app.get("/", (req, res) => {
   res.json({ status: "ok", accounts: b2Accounts.length, queued: jobQueue.length, active: isProcessing });
+});
+
+app.post(`/pick-b2-bucket/${BOT_TOKEN}`, async (req, res) => {
+  try {
+    const neededGB = Number(req.body?.needed_gb || 0);
+    const { selected, statuses } = await pickBestFitAccount(neededGB);
+    if (!selected) {
+      const summary = statuses.map((a) =>
+        a.ok
+          ? `${a.name} (${a.bucket}): ${a.usedGB}/10 GB (${a.freeGB} GB free)`
+          : `${a.name}: ${a.error}`
+      );
+      return res.json({ ok: false, error: "Storage Full", summary });
+    }
+    return res.json({
+      ok: true,
+      name: selected.name,
+      bucket: selected.bucket,
+      keyId: selected.keyId,
+      appKey: selected.appKey,
+      usedGB: selected.usedGB,
+      freeGB: selected.freeGB,
+    });
+  } catch (err) {
+    console.error("Pick B2 Bucket Error:", err);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
 });
 
 app.post(`/track-select/${BOT_TOKEN}`, async (req, res) => {
