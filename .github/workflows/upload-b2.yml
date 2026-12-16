@@ -1,4 +1,4 @@
-name: Telegram to Backblaze B2 (Interactive Audio + HD + 480p)
+name: Telegram to Backblaze B2 (Interactive Audio + Main HD)
 
 on:
   workflow_dispatch:
@@ -52,7 +52,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           curl -s https://rclone.org/install.sh | sudo bash
 
-      - name: Download, Interactive Audio Select, Clean, 480p & Upload to B2
+      - name: Download, Interactive Audio Select, Clean & Upload to B2
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -484,7 +484,7 @@ jobs:
 
                   cmd.append(out_mkv)
                   await run_ffmpeg_with_progress(
-                      cmd, total_duration, "Step 1/3: Remuxing Main HD", status_msg, stall_timeout=180
+                      cmd, total_duration, "Step 1/2: Remuxing Main HD", status_msg, stall_timeout=180
                   )
 
                   if os.path.exists(movie_file):
@@ -493,42 +493,16 @@ jobs:
                       if os.path.exists(a_path):
                           os.remove(a_path)
 
-                  # 6. Upload Main HD
-                  hd_size_gb = await upload_with_rclone(out_mkv, out_name, "File 1/2 (Main HD)", status_msg)
-
-                  # 7. Convert 480p Data Saver
-                  out_480_name = f"{SAFE_FILE_TITLE} - 480p DataSaver.mkv"
-                  out_480_mkv = f"work/{out_480_name}"
-
-                  cmd_480 = [
-                      "ffmpeg", "-y", "-i", out_mkv,
-                      "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?",
-                      "-map_metadata", "0",
-                      "-vf", "scale=-2:480",
-                      "-c:v", "libx264", "-preset", "superfast", "-crf", "28",
-                      "-maxrate", "300k", "-bufsize", "600k",
-                      "-threads", "0", "-pix_fmt", "yuv420p",
-                      "-c:a", "copy", "-c:s", "copy",
-                      out_480_mkv
-                  ]
-                  await run_ffmpeg_with_progress(
-                      cmd_480, total_duration, "Step 2/3: Converting 480p Data Saver", status_msg, stall_timeout=240
-                  )
+                  # 6. Upload Main HD Only
+                  hd_size_gb = await upload_with_rclone(out_mkv, out_name, "Main HD", status_msg)
 
                   if os.path.exists(out_mkv):
                       os.remove(out_mkv)
 
-                  # 8. Upload 480p Data Saver
-                  sd_size_gb = await upload_with_rclone(out_480_mkv, out_480_name, "File 2/2 (480p Data Saver)", status_msg)
-
-                  if os.path.exists(out_480_mkv):
-                      os.remove(out_480_mkv)
-
                   total_time = fmt_dur(time.time() - t0)
                   await status_msg.edit(
-                      f"✅ **Both Files Uploaded to B2 in {total_time}!**\n\n"
+                      f"✅ **Movie Uploaded to B2 in {total_time}!**\n\n"
                       f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
-                      f"📱 **Data Saver:** `{out_480_name}` ({sd_size_gb} GB)\n"
                       f"🎧 **Final Audio Tracks:** `{len(final_audio_meta)}` (Clean & Merged)\n"
                       f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
                       f"🪣 **Bucket:** `{B2_BUCKET}`"
