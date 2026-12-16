@@ -33,9 +33,12 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Mask Temporary B2 Keys
+        env:
+          KEY_ID: ${{ inputs.b2_key_id }}
+          APP_KEY: ${{ inputs.b2_app_key }}
         run: |
-          echo "::add-mask::${{ inputs.b2_key_id }}"
-          echo "::add-mask::${{ inputs.b2_app_key }}"
+          if [ "$KEY_ID" != "AUTO" ] && [ -n "$KEY_ID" ]; then echo "::add-mask::$KEY_ID"; fi
+          if [ "$APP_KEY" != "AUTO" ] && [ -n "$APP_KEY" ]; then echo "::add-mask::$APP_KEY"; fi
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -56,7 +59,7 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
           curl -s https://rclone.org/install.sh | sudo bash
 
-      - name: Download (Telegram / Magnet), Audio Manager, Rename & Upload to B2
+      - name: Download (Telegram / Magnet), Audio Manager, Rename & Best-Fit B2 Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -107,6 +110,9 @@ jobs:
 
           def log(msg):
               print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+          def bucket_label():
+              return "Auto Best-Fit (10 GB Fill-First)" if B2_BUCKET == "AUTO" else B2_BUCKET
 
           def fmt_dur(sec):
               sec = max(0, int(sec))
@@ -333,7 +339,7 @@ jobs:
           def post_json(url, payload):
               data = json.dumps(payload).encode("utf-8")
               req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
-              with urllib.request.urlopen(req, timeout=20) as resp:
+              with urllib.request.urlopen(req, timeout=30) as resp:
                   return json.loads(resp.read().decode("utf-8"))
 
           def get_json(url):
@@ -416,7 +422,7 @@ jobs:
               await safe_edit(
                   status_msg,
                   f"🚀 **Magnet Download Starting (qBit Engine)...**\n"
-                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{B2_BUCKET}`\n\n"
+                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
                   f"`{make_bar(0)}` **0%**\n"
                   f"⏳ Connecting via uTP + DHT + {len(merged)} Trackers..."
               )
@@ -474,7 +480,7 @@ jobs:
                               await safe_edit(
                                   status_msg,
                                   f"🚀 **Fetching Magnet Metadata (uTP + DHT)...**\n"
-                                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{B2_BUCKET}`\n\n"
+                                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
                                   f"`{make_bar(0)}` **0%**\n"
                                   f"👥 **Peers:** `{s.num_peers}` • **Seeders:** `{s.num_seeds}`\n"
                                   f"⏳ Searching swarm..."
@@ -488,7 +494,7 @@ jobs:
                               await safe_edit(
                                   status_msg,
                                   f"🚀 **Downloading Magnet for B2...**\n"
-                                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{B2_BUCKET}`\n\n"
+                                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
                                   f"`{make_bar(pct)}` **{pct:.1f}%**\n"
                                   f"📦 **Size:** `{fmt_bytes(done)} / {fmt_bytes(total)}`\n"
                                   f"⚡ **Speed:** `{fmt_bytes(dl_rate)}/s` (↑ `{fmt_bytes(ul_rate)}/s`)\n"
@@ -640,14 +646,14 @@ jobs:
               return size_gb
 
           async def main():
-              global CLEAN_TITLE
+              global CLEAN_TITLE, B2_KEY_ID, B2_APP_KEY, B2_BUCKET
               t0 = time.time()
               os.makedirs("work", exist_ok=True)
               client = await TelegramClient("bot_session", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
               start_label = "🚀 **Magnet → B2 Started...**" if MAGNET_LINK else "⚡ **Downloading Movie...**"
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"{start_label}\n🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{B2_BUCKET}`"
+                  f"{start_label}\n🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`"
               )
 
               try:
@@ -725,7 +731,7 @@ jobs:
                   keep_indices = decision.get("keep_indices", [])
                   extra_audio_ids = [int(x) for x in decision.get("extra_audio_ids", [])]
 
-                  # 4. Download Extra Audios (Prioritize Caption "Language: ..." -> Stream Tag -> Clean Filename)
+                  # 4. Download Extra Audios
                   custom_audios = []
                   for idx, a_id in enumerate(extra_audio_ids, start=1):
                       a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
@@ -819,7 +825,42 @@ jobs:
                       if os.path.exists(a_path):
                           os.remove(a_path)
 
-                  # 6. Upload Main HD Only
+                  # 6. Pick Exact Best-Fit Account (Fills Partially Used Accounts to 10GB First)
+                  exact_gb = round(os.path.getsize(out_mkv) / (1024 ** 3), 2)
+                  picked_info = ""
+                  if BOT_BASE_URL:
+                      try:
+                          await safe_edit(
+                              status_msg,
+                              f"🔍 **Checking Best-Fit B2 Account for `{exact_gb} GB`...**\n🎬 `{out_name}`"
+                          )
+                          pick = post_json(f"{BOT_BASE_URL}/pick-b2-bucket/{BOT_TOKEN}", {"needed_gb": exact_gb})
+                          if pick.get("ok"):
+                              B2_KEY_ID = pick["keyId"]
+                              B2_APP_KEY = pick["appKey"]
+                              B2_BUCKET = pick["bucket"]
+                              print(f"::add-mask::{B2_KEY_ID}", flush=True)
+                              print(f"::add-mask::{B2_APP_KEY}", flush=True)
+                              picked_info = f" ({pick['name']} • {pick['usedGB']} GB → {round(pick['usedGB'] + exact_gb, 2)}/10 GB)"
+                              log(f"Best-Fit selected: {pick['name']} ({B2_BUCKET}) - {pick['freeGB']} GB free for {exact_gb} GB")
+                          else:
+                              summary_lines = "\n".join(f"• `{s}`" for s in pick.get("summary", []))
+                              await safe_edit(
+                                  status_msg,
+                                  f"🚨 **Storage Full Alert!**\n\n"
+                                  f"🎬 `{out_name}`\n📦 Exact Size: `{exact_gb} GB`\n\n"
+                                  f"{summary_lines}\n\n👉 Kotha B2 account add chey (`/addb2`)."
+                              )
+                              return
+                      except Exception as pe:
+                          if B2_BUCKET == "AUTO":
+                              raise RuntimeError(f"Best-Fit bucket selection failed: {pe}")
+                          log(f"Re-check skipped, using pre-selected bucket {B2_BUCKET}: {pe}")
+
+                  if B2_BUCKET == "AUTO":
+                      raise RuntimeError("No B2 bucket resolved for upload.")
+
+                  # 7. Upload Main HD Only
                   hd_size_gb = await upload_with_rclone(out_mkv, out_name, "Main HD", status_msg)
 
                   if os.path.exists(out_mkv):
@@ -833,7 +874,7 @@ jobs:
                       f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
                       f"🎧 **Audios ({len(final_audio_meta)}):** `{lang_summary}`\n"
                       f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
-                      f"🪣 **Bucket:** `{B2_BUCKET}`"
+                      f"🪣 **Bucket:** `{B2_BUCKET}`{picked_info}"
                   )
               except Exception as e:
                   await safe_edit(status_msg, f"❌ **Workflow Failed:**\n`{str(e)[:900]}`")
