@@ -1,6 +1,11 @@
 import express from "express";
 import fetch from "node-fetch";
 import crypto from "crypto";
+import https from "https";
+import dns from "dns";
+
+dns.setDefaultResultOrder("ipv4first");
+const ipv4Agent = new https.Agent({ family: 4, keepAlive: true });
 
 const app = express();
 app.use(express.json());
@@ -51,7 +56,7 @@ function buildExtractPromptUI(selected = "all") {
     text:
       `🎧 <b>Audio Extract Mode ON!</b>\n` +
       `<blockquote>🎛 <b>Active Filter:</b> <code>${EXTRACT_FILTERS[selected] || "All Tracks"}</code></blockquote>\n` +
-      `Kindha filter select chesi, <b>Movie File</b> / <b>Magnet Link</b> / <b>Direct Link</b> pampu:`,
+      `Kindha filter select chesi, <b>Movie File</b> / <b>Magnet Link</b> / <b>Cloud &amp; Direct Link</b> pampu:`,
     buttons: [
       [mk("all", "All Tracks"), mk("dolby", "🔊 Only Dolby 5.1")],
       [mk("telugu", "🇮🇳 Only Telugu"), mk("tel_dolby", "🔊 Telugu (Dolby)")],
@@ -124,12 +129,12 @@ function extractDirectUrlInfo(raw = "") {
     try {
       const urlObj = new URL(directUrl);
       const base = decodeURIComponent(urlObj.pathname.split("/").pop() || "").replace(/\.[^/.]+$/, "");
-      if (base && !["download", "file", "video", "stream", "index"].includes(base.toLowerCase())) {
+      if (base && base.length > 3 && !["download", "file", "video", "stream", "index", "view"].includes(base.toLowerCase())) {
         title = base;
       }
     } catch (_) {}
   }
-  return { directUrl, title: title || "Direct Link Movie" };
+  return { directUrl, title: title || "Cloud Link Movie" };
 }
 
 // --- AES-256-GCM Encryption ---
@@ -165,6 +170,7 @@ async function loadB2Accounts() {
           Authorization: `Bearer ${GITHUB_TOKEN}`,
           Accept: "application/vnd.github+json",
         },
+        agent: ipv4Agent,
       }
     );
     if (res.ok) {
@@ -199,6 +205,7 @@ async function saveB2Accounts() {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(body),
+      agent: ipv4Agent,
     }
   );
   if (!res.ok) throw new Error(`GitHub Save Error: ${await res.text()}`);
@@ -212,6 +219,7 @@ async function checkAccountStorage(acc) {
     const authStr = Buffer.from(`${acc.keyId}:${acc.appKey}`).toString("base64");
     const authRes = await fetch("https://api.backblazeb2.com/b2api/v2/b2_authorize_account", {
       headers: { Authorization: `Basic ${authStr}` },
+      agent: ipv4Agent,
     });
     if (!authRes.ok) return { ...acc, ok: false, error: "Auth Failed" };
     const auth = await authRes.json();
@@ -220,6 +228,7 @@ async function checkAccountStorage(acc) {
       method: "POST",
       headers: { Authorization: auth.authorizationToken, "Content-Type": "application/json" },
       body: JSON.stringify({ accountId: auth.accountId, bucketName: acc.bucket }),
+      agent: ipv4Agent,
     });
     const bData = await bRes.json();
     const bucketObj = bData.buckets?.[0];
@@ -236,6 +245,7 @@ async function checkAccountStorage(acc) {
           maxFileCount: 1000,
           ...(nextFileName ? { startFileName: nextFileName } : {}),
         }),
+        agent: ipv4Agent,
       });
       const fData = await fRes.json();
       for (const f of fData.files || []) totalBytes += f.contentLength || 0;
@@ -250,13 +260,13 @@ async function checkAccountStorage(acc) {
   }
 }
 
-// --- Best-Fit Fill-First Selector (Fills Partially Used Accounts to 10GB First, Avoids Empty Ones) ---
+// --- Best-Fit Fill-First Selector (Fills Partially Used Accounts to 10GB First) ---
 async function pickBestFitAccount(neededGB) {
   if (b2Accounts.length === 0) await loadB2Accounts();
   const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
   const candidates = statuses
     .filter((a) => a.ok && a.freeGB >= neededGB)
-    .sort((a, b) => a.freeGB - b.freeGB); // Smallest freeGB (= highest usedGB) first!
+    .sort((a, b) => a.freeGB - b.freeGB);
   return { selected: candidates[0] || null, statuses };
 }
 
@@ -266,6 +276,7 @@ async function listBucketMovies(acc) {
     const authStr = Buffer.from(`${acc.keyId}:${acc.appKey}`).toString("base64");
     const authRes = await fetch("https://api.backblazeb2.com/b2api/v2/b2_authorize_account", {
       headers: { Authorization: `Basic ${authStr}` },
+      agent: ipv4Agent,
     });
     if (!authRes.ok) return { ok: false, error: "Auth Failed" };
     const auth = await authRes.json();
@@ -274,6 +285,7 @@ async function listBucketMovies(acc) {
       method: "POST",
       headers: { Authorization: auth.authorizationToken, "Content-Type": "application/json" },
       body: JSON.stringify({ accountId: auth.accountId, bucketName: acc.bucket }),
+      agent: ipv4Agent,
     });
     const bData = await bRes.json();
     const bucketObj = bData.buckets?.[0];
@@ -290,6 +302,7 @@ async function listBucketMovies(acc) {
           maxFileCount: 1000,
           ...(nextFileName ? { startFileName: nextFileName } : {}),
         }),
+        agent: ipv4Agent,
       });
       const fData = await fRes.json();
       for (const f of fData.files || []) {
@@ -344,14 +357,27 @@ function buildB2MovieListUI(acc, files, page = 0) {
   };
 }
 
-// --- Telegram Helpers ---
-async function tgCall(method, payload) {
-  const res = await fetch(`${TG_API}/${method}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  return res.json();
+// --- Telegram Helpers (IPv4 + Timeout + Auto-Retry) ---
+async function tgCall(method, payload, tries = 3) {
+  for (let i = 0; i < tries; i++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      const res = await fetch(`${TG_API}/${method}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        agent: ipv4Agent,
+        signal: controller.signal,
+      });
+      return await res.json();
+    } catch (err) {
+      if (i === tries - 1) throw err;
+      await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function sendMsg(chatId, text, buttons = null) {
@@ -371,8 +397,13 @@ function editMsg(chatId, messageId, text, buttons = null) {
   return tgCall("editMessageText", payload);
 }
 
-function deleteMsg(chatId, messageId) {
-  return tgCall("deleteMessage", { chat_id: chatId, message_id: messageId });
+async function deleteMsg(chatId, messageId) {
+  try {
+    return await tgCall("deleteMessage", { chat_id: chatId, message_id: messageId }, 2);
+  } catch (err) {
+    console.warn("DeleteMsg skipped:", err.code || err.message);
+    return { ok: false };
+  }
 }
 
 async function updateOrSend(chatId, state, text, buttons = null) {
@@ -388,7 +419,7 @@ async function updateOrSend(chatId, state, text, buttons = null) {
 }
 
 function answerCallback(callbackQueryId, text = "") {
-  return tgCall("answerCallbackQuery", { callback_query_id: callbackQueryId, text });
+  return tgCall("answerCallbackQuery", { callback_query_id: callbackQueryId, text }).catch(() => {});
 }
 
 // --- GitHub Actions Helpers ---
@@ -403,6 +434,7 @@ async function triggerWorkflow(workflowFile, inputs) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ ref: "main", inputs }),
+      agent: ipv4Agent,
     }
   );
   if (!res.ok) {
@@ -422,14 +454,14 @@ async function cancelWorkflowRuns(workflowFile) {
   for (const status of ["in_progress", "queued"]) {
     const res = await fetch(
       `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/workflows/${workflowFile}/runs?status=${status}`,
-      { headers }
+      { headers, agent: ipv4Agent }
     );
     if (!res.ok) continue;
     const data = await res.json();
     for (const run of data.workflow_runs || []) {
       const cRes = await fetch(
         `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs/${run.id}/cancel`,
-        { method: "POST", headers }
+        { method: "POST", headers, agent: ipv4Agent }
       );
       if (cRes.ok || cRes.status === 202) cancelledCount++;
     }
@@ -446,14 +478,14 @@ async function cancelRunningWorkflows() {
   for (const status of ["in_progress", "queued"]) {
     const res = await fetch(
       `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs?status=${status}`,
-      { headers }
+      { headers, agent: ipv4Agent }
     );
     if (!res.ok) continue;
     const data = await res.json();
     for (const run of data.workflow_runs || []) {
       const cRes = await fetch(
         `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/actions/runs/${run.id}/cancel`,
-        { method: "POST", headers }
+        { method: "POST", headers, agent: ipv4Agent }
       );
       if (cRes.ok || cRes.status === 202) cancelledCount++;
     }
@@ -568,8 +600,10 @@ async function processQueue() {
     }
 
     const isMagnet = Boolean(job.magnetLink);
+    const isDirect = Boolean(job.directUrl);
+    const isRemote = isMagnet || isDirect;
     const hdGB = (job.fileSize || 0) / 1024 ** 3;
-    const neededGB = isMagnet ? 0.2 : Number((hdGB * 1.05).toFixed(2));
+    const neededGB = isRemote ? 0.2 : Number((hdGB * 1.05).toFixed(2));
 
     const { selected, statuses } = await pickBestFitAccount(neededGB);
 
@@ -586,7 +620,7 @@ async function processQueue() {
         job.chatId,
         `🚨 <b>Storage Full Alert!</b>\n\n` +
           `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
-          `📦 Space Needed: <b>${isMagnet ? "No free space left" : `~${neededGB} GB (Main HD)`}</b>\n\n` +
+          `📦 Space Needed: <b>${isRemote ? "No free space left" : `~${neededGB} GB (Main HD)`}</b>\n\n` +
           `<blockquote>${summary}</blockquote>\n` +
           `👉 Kotha B2 account add cheyyadaniki <b>/addb2</b> click chey.`
       );
@@ -599,24 +633,29 @@ async function processQueue() {
     const callbackUrl = baseUrl ? `${baseUrl}/job-done/${BOT_TOKEN}` : "";
     const jobId = crypto.randomBytes(4).toString("hex");
 
-    // For magnets, exact file size isn't known yet — workflow will ask /pick-b2-bucket right before upload
     const gh = await triggerWorkflow(B2_WORKFLOW, {
       job_id: jobId,
       chat_id: String(job.chatId),
       movie_msg_id: job.movieMsgId ? String(job.movieMsgId) : "",
       magnet_link: job.magnetLink || "",
+      direct_url: job.directUrl || "",
       movie_title: job.movieTitle,
-      b2_key_id: isMagnet ? "AUTO" : selected.keyId,
-      b2_app_key: isMagnet ? "AUTO" : selected.appKey,
-      b2_bucket: isMagnet ? "AUTO" : selected.bucket,
+      b2_key_id: isRemote ? "AUTO" : selected.keyId,
+      b2_app_key: isRemote ? "AUTO" : selected.appKey,
+      b2_bucket: isRemote ? "AUTO" : selected.bucket,
       bot_base_url: baseUrl,
       callback_url: callbackUrl,
     });
 
     if (gh.ok) {
-      const routeInfo = isMagnet
-        ? `📥 Source: <b>🧲 Magnet Link</b>\n☁️ Account: <b>Auto Best-Fit</b> <i>(Exact size tarvata partial-fill account pick chestundi)</i>`
-        : `📥 Source: <b>📁 Telegram File</b>\n☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n📊 Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b> <i>(Fill-First)</i>`;
+      let routeInfo = "";
+      if (isDirect) {
+        routeInfo = `📥 Source: <b>🔗 Cloud / Direct Link (16x)</b>\n☁️ Account: <b>Auto Best-Fit</b> <i>(Exact size tarvata partial-fill account pick chestundi)</i>`;
+      } else if (isMagnet) {
+        routeInfo = `📥 Source: <b>🧲 Magnet Link</b>\n☁️ Account: <b>Auto Best-Fit</b> <i>(Exact size tarvata partial-fill account pick chestundi)</i>`;
+      } else {
+        routeInfo = `📥 Source: <b>📁 Telegram File</b>\n☁️ Account: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n📊 Storage: <b>${selected.usedGB} GB used</b> • <b>${selected.freeGB} GB free</b> <i>(Fill-First)</i>`;
+      }
 
       await sendMsg(
         job.chatId,
@@ -646,7 +685,7 @@ const MAIN_MENU_TEXT =
 
 const MAIN_MENU_BTN = [
   [{ text: "🎧 Extract Audio (File / Magnet / Link)", callback_data: "mode_extract", style: "primary" }],
-  [{ text: "☁️ Upload Movie to B2 (File / Magnet)", callback_data: "mode_b2", style: "success" }],
+  [{ text: "☁️ Upload Movie to B2 (File / Magnet / Link)", callback_data: "mode_b2", style: "success" }],
   [{ text: "🎛 Edit B2 Movie Audio (Add / Rename)", callback_data: "mode_edit_b2", style: "primary" }],
   [
     { text: "📊 B2 Storage", callback_data: "check_storage" },
@@ -662,7 +701,9 @@ const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "canc
 
 const B2_PROMPT_TEXT =
   "☁️ <b>Smart B2 Upload Mode ON!</b>\n" +
-  "<blockquote>📁 <b>Movie File</b> (up to 4 GB) leda 🧲 <b>Magnet Link</b> pampu.</blockquote>\n" +
+  "<blockquote>📁 <b>Movie File</b> (up to 4 GB)\n" +
+  "🧲 <b>Magnet Link</b>\n" +
+  "🔗 <b>All Cloud / Direct Links</b> (R2, Instant, MultiCloud, Pixeldrain, Gofile, GDrive, VikingFile, GDFlix, FilePress, m3u8)</blockquote>\n" +
   "<i>Download ayyaka movie lo unna audio tracks anni chupistha — akkade remove/add cheskovachu &amp; 10 GB Fill-First account lo upload avuthundi!</i>";
 
 const ADD_B2_STEP1_TEXT =
@@ -808,7 +849,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         await editMsg(chatId, msgId, "⏳ <b>Cancelling Extraction...</b>");
         const stopped = await cancelWorkflowRuns(EXTRACT_WORKFLOW);
         if (userState.get(chatId)?.mode === "extract") userState.delete(chatId);
-        await deleteMsg(chatId, msgId).catch(() => {});
+        await deleteMsg(chatId, msgId);
         return sendMsg(
           chatId,
           `🛑 <b>Extraction Cancelled!</b>\n• Stopped GitHub Job(s): <b>${stopped}</b>\n\n` + MAIN_MENU_TEXT,
@@ -1096,7 +1137,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       if (data === "check_queue") {
         const activeTxt = currentJob ? `▶️ <b>Running:</b> ${esc(currentJob.movieTitle)}\n\n` : "💤 Currently idle.\n\n";
         const qList = jobQueue.length
-          ? jobQueue.map((j, i) => `${i + 1}. ${j.magnetLink ? "🧲 " : ""}${esc(j.movieTitle)}`).join("\n")
+          ? jobQueue
+              .map((j, i) => `${i + 1}. ${j.directUrl ? "🔗 " : j.magnetLink ? "🧲 " : ""}${esc(j.movieTitle)}`)
+              .join("\n")
           : "Queue empty.";
         return editMsg(
           chatId,
@@ -1209,7 +1252,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (text === "/queue") {
       const activeTxt = currentJob ? `▶️ <b>Running:</b> ${esc(currentJob.movieTitle)}\n\n` : "💤 Currently idle.\n\n";
       const qList = jobQueue.length
-        ? jobQueue.map((j, i) => `${i + 1}. ${j.magnetLink ? "🧲 " : ""}${esc(j.movieTitle)}`).join("\n")
+        ? jobQueue
+            .map((j, i) => `${i + 1}. ${j.directUrl ? "🔗 " : j.magnetLink ? "🧲 " : ""}${esc(j.movieTitle)}`)
+            .join("\n")
         : "Queue empty.";
       return sendMsg(
         chatId,
@@ -1342,7 +1387,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         if (isAudioOnlyMedia(msg)) {
           return sendMsg(
             chatId,
-            "❌ <b>Idi Audio file!</b>\nMundhu <b>Movie (Video)</b> file leda <b>Magnet Link</b> pampu. Existing B2 movie ki audio add cheyyalante <b>🎛 Edit B2 Movie Audio</b> (/editb2) vaadu."
+            "❌ <b>Idi Audio file!</b>\nMundhu <b>Movie (Video)</b> file, <b>Magnet Link</b>, leda <b>Cloud/Direct Link</b> pampu. Existing B2 movie ki audio add cheyyalante <b>🎛 Edit B2 Movie Audio</b> (/editb2) vaadu."
           );
         }
 
@@ -1350,6 +1395,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           chatId,
           movieMsgId: msgId,
           magnetLink: "",
+          directUrl: "",
           movieTitle,
           fileSize,
         });
@@ -1364,7 +1410,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
     }
 
-    // --- Magnet Link Handling ---
+    // --- Magnet Link Handling (Check BEFORE Direct URL so tracker http links don't clash) ---
     const rawBody = msg.text || msg.caption || "";
     const magnetInfo = extractMagnetInfo(rawBody);
     if (magnetInfo) {
@@ -1396,6 +1442,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
           chatId,
           movieMsgId: "",
           magnetLink: magnetInfo.magnetLink,
+          directUrl: "",
           movieTitle: magnetInfo.title,
           fileSize: 0,
         });
@@ -1418,7 +1465,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
     }
 
-    // --- Direct HTTP/HTTPS Download Link Handling ---
+    // --- Direct / Cloud / Mirror HTTP(S) Link Handling ---
     const directInfo = extractDirectUrlInfo(rawBody);
     if (directInfo) {
       if (state?.mode === "extract") {
@@ -1426,7 +1473,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         await updateOrSend(
           chatId,
           state,
-          `⚡ <b>16x Direct Link Audio Extraction started...</b>\n<blockquote>🎬 ${esc(directInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code></blockquote>`,
+          `⚡ <b>16x Cloud/Direct Link Extraction started...</b>\n<blockquote>🎬 ${esc(directInfo.title)}\n🎛 Filter: <code>${EXTRACT_FILTERS[filterKey]}</code></blockquote>`,
           CANCEL_EXTRACT_BTN
         );
         const gh = await triggerWorkflow(EXTRACT_WORKFLOW, {
@@ -1444,10 +1491,29 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return;
       }
 
+      if (state?.mode === "b2_wait_movie") {
+        jobQueue.push({
+          chatId,
+          movieMsgId: "",
+          magnetLink: "",
+          directUrl: directInfo.directUrl,
+          movieTitle: directInfo.title,
+          fileSize: 0,
+        });
+        const pos = jobQueue.length;
+        await sendMsg(
+          chatId,
+          `✅ <b>Cloud / Direct Link Added to B2 Queue (#${pos}):</b>\n<blockquote>🔗 ${esc(directInfo.title)}</blockquote>\n` +
+            `⏳ 16x Turbo download ayyaka audio tracks select chese menu vastundi.`
+        );
+        processQueue();
+        return;
+      }
+
       if (!state) {
         return sendMsg(
           chatId,
-          "⚠️ Direct link extract cheyyalante mundhu <b>🎧 Extract Audio</b> (/extract) select chey:",
+          "⚠️ Cloud / Direct link use cheyyalante mundhu <b>🎧 Extract Audio</b> (/extract) leda <b>☁️ Upload Movie to B2</b> (/b2) select chey:",
           MAIN_MENU_BTN
         );
       }
@@ -1461,7 +1527,7 @@ app.get("/set-webhook", async (req, res) => {
   const renderUrl = process.env.RENDER_EXTERNAL_URL || req.query.url;
   if (!renderUrl) return res.status(400).send("Pass ?url=https://your-app.onrender.com");
   const webhookUrl = `${renderUrl.replace(/\/$/, "")}/webhook/${BOT_TOKEN}`;
-  const tgRes = await fetch(`${TG_API}/setWebhook?url=${encodeURIComponent(webhookUrl)}`);
+  const tgRes = await fetch(`${TG_API}/setWebhook?url=${encodeURIComponent(webhookUrl)}`, { agent: ipv4Agent });
   res.json(await tgRes.json());
 });
 
