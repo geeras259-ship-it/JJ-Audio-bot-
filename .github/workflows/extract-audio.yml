@@ -35,10 +35,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-telethon-lt-v3
+          key: ${{ runner.os }}-pip-telethon-lt-links-v4
 
-      - name: Install deps (Telethon + Cryptg + Libtorrent)
-        run: pip install -q telethon cryptg libtorrent
+      - name: Install deps (Telethon + Cryptg + Libtorrent + Smart Link Resolver)
+        run: pip install -q telethon cryptg libtorrent requests beautifulsoup4 yt-dlp
 
       - name: Install FFmpeg & aria2
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
@@ -59,6 +59,8 @@ jobs:
         run: |
           python3 -u - <<'EOF'
           import os, json, re, time, random, shutil, asyncio, mimetypes, subprocess, urllib.parse, urllib.request
+          import requests
+          from bs4 import BeautifulSoup
           import libtorrent as lt
           from telethon import TelegramClient, Button
           from telethon.sessions import StringSession
@@ -84,6 +86,7 @@ jobs:
           AUDIO_FILTER = (os.environ.get("AUDIO_FILTER") or "all").strip().lower()
 
           CANCEL_BTN = [[Button.inline("🛑 Cancel Extract", b"cancel_extract")]]
+          BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
           FILTER_LABELS = {
               "all": "All Tracks",
@@ -110,7 +113,7 @@ jobs:
               url = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
               trackers = []
               try:
-                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                  req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
                   with urllib.request.urlopen(req, timeout=8) as resp:
                       lines = resp.read().decode("utf-8", errors="ignore").splitlines()
                       trackers = [
@@ -154,14 +157,14 @@ jobs:
               try:
                   path = urllib.parse.urlparse(url).path
                   base = os.path.splitext(os.path.basename(urllib.parse.unquote(path)))[0]
-                  if base and base.lower() not in ("download", "file", "video", "stream", "index"):
+                  if base and len(base) > 3 and base.lower() not in ("download", "file", "video", "stream", "index", "view"):
                       return clean_title(base)
               except Exception:
                   pass
-              return "Direct Link Movie"
+              return "Cloud Link Movie"
 
           INPUT_TITLE = os.environ.get("MOVIE_TITLE", "").strip()
-          if INPUT_TITLE:
+          if INPUT_TITLE and INPUT_TITLE not in ("Cloud Link Movie", "Direct Link Movie"):
               RAW_TITLE = clean_title(INPUT_TITLE)
           elif DIRECT_URL:
               RAW_TITLE = title_from_url(DIRECT_URL)
@@ -227,7 +230,7 @@ jobs:
                   picked = all_tracks
 
               if not picked:
-                  return all_tracks, True  # Fallback to all so download isn't wasted
+                  return all_tracks, True
               return picked, False
 
           def make_bar(pct, length=12):
@@ -277,6 +280,205 @@ jobs:
                   t = f"{s}s"
               return f"Inka ~{t} lo ayipothundi"
 
+          # --- Universal Smart Cloud / Mirror Link Resolver ---
+          def resolve_smart_url(start_url):
+              sess = requests.Session()
+              sess.headers.update({
+                  "User-Agent": BROWSER_UA,
+                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                  "Accept-Language": "en-US,en;q=0.9",
+              })
+              extra_headers = {}
+
+              m_pd = re.search(r'pixeldrain\.(?:com|dev)/u/([A-Za-z0-9]+)', start_url, re.I)
+              if m_pd:
+                  return f"https://pixeldrain.com/api/file/{m_pd.group(1)}?download", extra_headers, False
+
+              m_gd = re.search(r'drive\.google\.com/(?:file/d/|open\?id=|uc\?id=)([A-Za-z0-9_-]+)', start_url, re.I)
+              if m_gd:
+                  return f"https://drive.usercontent.google.com/download?id={m_gd.group(1)}&export=download&confirm=t", extra_headers, False
+
+              if "dropbox.com/" in start_url.lower():
+                  parsed = urllib.parse.urlparse(start_url)
+                  qs = urllib.parse.parse_qs(parsed.query)
+                  qs["dl"] = ["1"]
+                  new_q = urllib.parse.urlencode(qs, doseq=True)
+                  return urllib.parse.urlunparse(parsed._replace(query=new_q)), extra_headers, False
+
+              m_gf = re.search(r'gofile\.io/d/([A-Za-z0-9]+)', start_url, re.I)
+              if m_gf:
+                  try:
+                      acc_r = sess.post("https://api.gofile.io/accounts", timeout=15).json()
+                      token = (acc_r.get("data") or {}).get("token", "")
+                      if token:
+                          c_r = sess.get(
+                              f"https://api.gofile.io/contents/{m_gf.group(1)}?wt=4fd6sg89d7s6",
+                              headers={"Authorization": f"Bearer {token}"},
+                              timeout=15,
+                          ).json()
+                          children = ((c_r.get("data") or {}).get("children") or {}).values()
+                          vids = [c for c in children if c.get("link")]
+                          if vids:
+                              best = max(vids, key=lambda x: x.get("size", 0))
+                              extra_headers["Cookie"] = f"accountToken={token}"
+                              return best["link"], extra_headers, False
+                  except Exception as e:
+                      print(f"Gofile API warning: {e}", flush=True)
+
+              if ".m3u8" in start_url.lower():
+                  return start_url, extra_headers, True
+
+              cur_url = start_url
+              visited = set()
+
+              def score_candidate(url_cand, label_text):
+                  u = url_cand.lower()
+                  t = (label_text or "").lower()
+                  bad_tokens = (
+                      "javascript:", "mailto:", "t.me/", "telegram.me/", "/login", "/register",
+                      "/signup", "contact", "privacy", "terms", "dmca", "report", "twitter.com",
+                      "facebook.com", "instagram.com", "whatsapp.com", "doubleclick", "googlesyndication"
+                  )
+                  if any(b in u for b in bad_tokens):
+                      return -100
+                  if re.search(r'\.(css|js|png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)', u):
+                      return -100
+
+                  score = 0
+                  if re.search(r'\.(mkv|mp4|avi|mov|m4v|webm)(\?|$)', u):
+                      score += 120
+                  if ".m3u8" in u:
+                      score += 95
+                  if any(k in u for k in ("r2.dev", "r2.cloudflarestorage.com", "workers.dev", "googleusercontent.com", "pixeldrain.com/api/file", "pub-", "fsl", "cdn")):
+                      score += 95
+                  if any(k in t or k in u for k in ("turbo", "r2", "instant download", "10 gbps", "10gbps", "fast download", "direct download", "download now", "download file")):
+                      score += 80
+                  if any(k in t or k in u for k in ("pixeldrain", "vikingfile", "gofile", "hubcloud", "gdflix", "filepress", "gdbazar", "buzzheavier")):
+                      score += 55
+                  if "watch online" in t or "stream" in t:
+                      score += 20
+                  return score
+
+              for hop in range(4):
+                  if cur_url in visited:
+                      break
+                  visited.add(cur_url)
+                  try:
+                      resp = sess.get(cur_url, stream=True, allow_redirects=True, timeout=20)
+                  except Exception as e:
+                      print(f"Resolve hop {hop+1} warning: {e}", flush=True)
+                      break
+
+                  final_u = resp.url
+                  ct = (resp.headers.get("Content-Type") or "").lower()
+                  cd = (resp.headers.get("Content-Disposition") or "").lower()
+                  cl = int(resp.headers.get("Content-Length") or 0)
+
+                  if ".m3u8" in final_u.lower() or "mpegurl" in ct:
+                      resp.close()
+                      return final_u, extra_headers, True
+
+                  if ("text/html" not in ct and ct != "") or ("attachment" in cd) or (cl > 25 * 1024 * 1024):
+                      resp.close()
+                      if sess.cookies:
+                          extra_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in sess.cookies.get_dict().items())
+                      if cur_url != final_u:
+                          extra_headers["Referer"] = cur_url
+                      return final_u, extra_headers, False
+
+                  html = resp.raw.read(1024 * 1024, decode_content=True).decode("utf-8", errors="ignore")
+                  resp.close()
+
+                  if resp.status_code in (403, 503) and ("cf-mitigated" in resp.headers or "just a moment" in html.lower() or "turnstile" in html.lower()):
+                      raise RuntimeError(
+                          "Cloudflare/Captcha protection undi — browser lo 'Turbo Download (R2)' / 'Instant Download' click chesi direct download link copy chesi pampu!"
+                      )
+
+                  soup = BeautifulSoup(html, "html.parser")
+                  mf_btn = soup.find("a", id="downloadButton")
+                  if mf_btn and mf_btn.get("href"):
+                      extra_headers["Referer"] = final_u
+                      cur_url = urllib.parse.urljoin(final_u, mf_btn["href"])
+                      continue
+
+                  meta_ref = soup.find("meta", attrs={"http-equiv": re.compile("refresh", re.I)})
+                  if meta_ref and meta_ref.get("content"):
+                      m_ref = re.search(r'url\s*=\s*["\']?([^"\'\s;>]+)', meta_ref["content"], re.I)
+                      if m_ref:
+                          extra_headers["Referer"] = final_u
+                          cur_url = urllib.parse.urljoin(final_u, m_ref.group(1))
+                          continue
+
+                  candidates = []
+                  for tag in soup.find_all("a", href=True):
+                      href = urllib.parse.urljoin(final_u, tag["href"].strip())
+                      if href.startswith(("http://", "https://")) and href not in visited:
+                          label = tag.get_text(" ", strip=True)
+                          sc = score_candidate(href, label)
+                          if sc > 0:
+                              candidates.append((sc, href, label))
+
+                  for tag in soup.find_all(["button", "a", "div"]):
+                      label = tag.get_text(" ", strip=True)
+                      for attr in ("data-href", "data-url", "data-link", "onclick"):
+                          val = tag.get(attr)
+                          if not val:
+                              continue
+                          m_u = re.search(r'(https?://[^\s"\'\)\]>]+)', str(val))
+                          if m_u:
+                              u_attr = m_u.group(1).strip()
+                              if u_attr not in visited:
+                                  sc = score_candidate(u_attr, label)
+                                  if sc > 0:
+                                      candidates.append((sc, u_attr, label))
+
+                  for tag in soup.find_all(["source", "video"], src=True):
+                      src = urllib.parse.urljoin(final_u, tag["src"].strip())
+                      if src.startswith(("http://", "https://")) and src not in visited:
+                          sc = score_candidate(src, "video source")
+                          if sc > 0:
+                              candidates.append((sc, src, "video source"))
+
+                  for m_js in re.finditer(r'(?:window\.location(?:\.href)?|location\.replace|var\s+url|const\s+url|href)\s*[=(]\s*["\'](https?://[^"\']+)["\']', html, re.I):
+                      u_js = m_js.group(1).strip()
+                      if u_js not in visited:
+                          sc = score_candidate(u_js, "js redirect") + 15
+                          if sc > 0:
+                              candidates.append((sc, u_js, "js redirect"))
+
+                  for m_raw in re.finditer(r'https?://[^\s"\'<>\\]+(?:\.(?:mkv|mp4|m3u8)|r2\.dev|r2\.cloudflarestorage\.com|workers\.dev|googleusercontent\.com)[^\s"\'<>\\]*', html, re.I):
+                      u_raw = m_raw.group(0).strip()
+                      if u_raw not in visited:
+                          candidates.append((130, u_raw, "direct media url"))
+
+                  if not candidates:
+                      break
+
+                  candidates.sort(key=lambda x: x[0], reverse=True)
+                  best_sc, best_u, best_lbl = candidates[0]
+                  print(f"Resolver hop {hop+1}: picked '{best_lbl[:35]}' (score {best_sc})", flush=True)
+                  extra_headers["Referer"] = final_u
+                  if sess.cookies:
+                      extra_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in sess.cookies.get_dict().items())
+
+                  m_pd2 = re.search(r'pixeldrain\.(?:com|dev)/u/([A-Za-z0-9]+)', best_u, re.I)
+                  if m_pd2:
+                      return f"https://pixeldrain.com/api/file/{m_pd2.group(1)}?download", extra_headers, False
+
+                  cur_url = best_u
+
+              return cur_url, extra_headers, (".m3u8" in cur_url.lower())
+
+          def is_html_junk_file(path):
+              try:
+                  if os.path.getsize(path) > 5 * 1024 * 1024:
+                      return False
+                  with open(path, "rb") as f:
+                      head = f.read(512).lstrip().lower()
+                  return head.startswith((b"<!doctype", b"<html", b"<?xml")) or b"<html" in head
+              except Exception:
+                  return False
+
           def format_aria2_http_card(stats):
               size_m = re.search(r'([\d.]+(?:[KMG]?i?B))/([\d.]+(?:[KMG]?i?B))\((\d+)%\)', stats)
               dl_m = re.search(r'DL:([\d.]+(?:[KMG]?i?B))', stats)
@@ -293,7 +495,7 @@ jobs:
                   bar = make_bar(pct)
                   eta_text = fmt_eta_str(eta_m.group(1)) if eta_m else "Calculating..."
                   return (
-                      f"⚡ **16x Turbo Direct Downloading...**\n"
+                      f"⚡ **16x Turbo Cloud Downloading...**\n"
                       f"🎬 `{RAW_TITLE}`\n\n"
                       f"`{bar}` **{pct}%**\n"
                       f"📦 **Size:** `{done_str} / {total_str}`\n"
@@ -301,7 +503,7 @@ jobs:
                       f"⏱ **Left:** `{eta_text}`"
                   )
               return (
-                  f"⚡ **Connecting 16x Direct Streams...**\n"
+                  f"⚡ **Connecting 16x Cloud Streams...**\n"
                   f"🎬 `{RAW_TITLE}`\n\n"
                   f"`{make_bar(0)}` **0%**\n"
                   f"⚡ **Speed:** `{speed_str}`"
@@ -354,7 +556,7 @@ jobs:
                       )
                       await asyncio.sleep(15)
 
-          # --- 4x Parallel Fast Uploader (Same DC Auth Key, Zero Login Spam) ---
+          # --- 4x Parallel Fast Uploader ---
           async def create_upload_workers(live_session, count=4):
               workers = []
               for i in range(count):
@@ -380,7 +582,7 @@ jobs:
               if file_size <= 10 * 1024 * 1024 or not workers:
                   return None
 
-              part_size = 512 * 1024  # 512 KB (Telegram max chunk size)
+              part_size = 512 * 1024
               total_parts = (file_size + part_size - 1) // part_size
               file_id = random.randint(1, 2**62)
 
@@ -493,6 +695,65 @@ jobs:
                   status_msg,
               )
 
+          async def download_with_ytdlp(url, headers, dl_dir, status_msg):
+              await safe_edit(
+                  status_msg,
+                  f"⚡ **Stream / Mirror Fallback Downloader (yt-dlp)...**\n"
+                  f"🎬 `{RAW_TITLE}`\n⏳ Fetching video stream..."
+              )
+              cmd = [
+                  "yt-dlp", "--no-playlist", "--no-part",
+                  "-N", "16",
+                  "--user-agent", BROWSER_UA,
+                  "-o", os.path.join(dl_dir, "%(title).120s.%(ext)s"),
+              ]
+              if headers.get("Referer"):
+                  cmd += ["--referer", headers["Referer"]]
+              for k, v in headers.items():
+                  if k.lower() != "referer":
+                      cmd += ["--add-header", f"{k}:{v}"]
+              cmd.append(url)
+
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+              )
+              last_edit = 0.0
+              tail = []
+              while True:
+                  line_b = await proc.stdout.readline()
+                  if not line_b:
+                      break
+                  ln = line_b.decode("utf-8", errors="ignore").strip()
+                  if ln:
+                      tail.append(ln)
+                      if len(tail) > 8:
+                          tail.pop(0)
+                  m = re.search(r'(\d+(?:\.\d+)?)%.*?at\s+([^\s]+).*?ETA\s+([^\s]+)', ln)
+                  if m:
+                      now = time.time()
+                      if now - last_edit >= 5:
+                          last_edit = now
+                          pct = float(m.group(1))
+                          await safe_edit(
+                              status_msg,
+                              f"⚡ **Downloading Stream (yt-dlp)...**\n"
+                              f"🎬 `{RAW_TITLE}`\n\n"
+                              f"`{make_bar(pct)}` **{pct:.1f}%**\n"
+                              f"⚡ **Speed:** `{m.group(2)}` • ⏱ **ETA:** `{m.group(3)}`"
+                          )
+              await proc.wait()
+              if proc.returncode != 0:
+                  raise RuntimeError(f"yt-dlp failed: {(tail[-1] if tail else proc.returncode)}")
+
+              files = [
+                  os.path.join(dl_dir, fn)
+                  for fn in os.listdir(dl_dir)
+                  if os.path.isfile(os.path.join(dl_dir, fn)) and not fn.endswith((".part", ".ytdl"))
+              ]
+              if not files:
+                  raise RuntimeError("Link nunchi video file save avvaledu.")
+              return max(files, key=os.path.getsize)
+
           async def download_direct_url(url, status_msg):
               dl_dir = os.path.abspath("direct_dl")
               shutil.rmtree(dl_dir, ignore_errors=True)
@@ -500,7 +761,19 @@ jobs:
 
               await safe_edit(
                   status_msg,
-                  f"⚡ **Starting 16x Direct Link Download...**\n"
+                  f"🔎 **Resolving Cloud / Mirror Link...**\n"
+                  f"🎬 `{RAW_TITLE}`\n⏳ Extracting fastest R2 / Instant server..."
+              )
+
+              resolved_url, headers, is_hls = await asyncio.to_thread(resolve_smart_url, url)
+              print(f"Resolved URL (hls={is_hls}): {resolved_url[:100]}", flush=True)
+
+              if is_hls:
+                  return await download_with_ytdlp(resolved_url, headers, dl_dir, status_msg)
+
+              await safe_edit(
+                  status_msg,
+                  f"⚡ **Starting 16x Turbo Cloud Download...**\n"
                   f"🎬 `{RAW_TITLE}`\n\n"
                   f"`{make_bar(0)}` **0%**\n"
                   f"⏳ Opening 16 parallel connections..."
@@ -521,11 +794,13 @@ jobs:
                   "--timeout=30",
                   "--check-certificate=false",
                   "--content-disposition-default-utf8=true",
-                  "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                  f"--user-agent={BROWSER_UA}",
                   "--summary-interval=4",
                   "--console-log-level=notice",
-                  url,
               ]
+              for k, v in headers.items():
+                  cmd.append(f"--header={k}: {v}")
+              cmd.append(resolved_url)
 
               proc = await asyncio.create_subprocess_exec(
                   *cmd,
@@ -554,19 +829,27 @@ jobs:
                           await safe_edit(status_msg, format_aria2_http_card(m.group(1)))
 
               await proc.wait()
-              if proc.returncode != 0:
-                  err_hint = tail_logs[-1] if tail_logs else f"exit {proc.returncode}"
-                  raise RuntimeError(f"Direct link download failed ({err_hint}) — link expired/blocked avvochu.")
 
               files = [
                   os.path.join(dl_dir, fn)
                   for fn in os.listdir(dl_dir)
                   if os.path.isfile(os.path.join(dl_dir, fn)) and not fn.endswith(".aria2")
               ]
-              if not files:
-                  raise RuntimeError("Direct link nunchi file emi save avvaledu.")
+              best_file = max(files, key=os.path.getsize) if files else None
 
-              return max(files, key=os.path.getsize)
+              if proc.returncode != 0 or not best_file or is_html_junk_file(best_file):
+                  shutil.rmtree(dl_dir, ignore_errors=True)
+                  os.makedirs(dl_dir, exist_ok=True)
+                  try:
+                      best_file = await download_with_ytdlp(url, headers, dl_dir, status_msg)
+                  except Exception:
+                      err_hint = tail_logs[-1] if tail_logs else f"exit {proc.returncode}"
+                      raise RuntimeError(
+                          f"Ee link direct video kadu / Captcha block undi ({err_hint[:120]}). "
+                          "Browser lo 'Turbo Download (R2)' leda 'Instant Download' click chesi actual download link copy chesi pampu!"
+                      )
+
+              return best_file
 
           async def download_magnet_libtorrent(magnet, status_msg):
               global RAW_TITLE
@@ -687,7 +970,7 @@ jobs:
 
                       if now - last_active > 480:
                           raise RuntimeError(
-                              "8 mins ga 0 B/s undi — ee magnet lo active seeders leru. Direct Link (Debrid/Seedr) try chey!"
+                              "8 mins ga 0 B/s undi — ee magnet lo active seeders leru. Direct Link (R2 / Instant) try chey!"
                           )
 
                       if now - last_edit >= 5:
@@ -756,7 +1039,7 @@ jobs:
               upload_workers = []
 
               if DIRECT_URL:
-                  mode_icon = "⚡ 16x Direct Link"
+                  mode_icon = "⚡ 16x Cloud Link"
               elif MAGNET_LINK:
                   mode_icon = "🚀 Ultra Magnet"
               else:
@@ -774,7 +1057,7 @@ jobs:
                   if DIRECT_URL:
                       movie_file = await download_direct_url(DIRECT_URL, status_msg)
                       file_base = os.path.splitext(os.path.basename(movie_file))[0]
-                      if file_base and file_base.lower() not in ("download", "file", "video", "stream", "index"):
+                      if file_base and len(file_base) > 3 and file_base.lower() not in ("download", "file", "video", "stream", "index", "view"):
                           RAW_TITLE = clean_title(file_base)
                   elif MAGNET_LINK:
                       movie_file = await download_magnet_libtorrent(MAGNET_LINK, status_msg)
