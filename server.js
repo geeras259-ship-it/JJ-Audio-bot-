@@ -20,15 +20,19 @@ const BOT_TOKEN = process.env.BOT_TOKEN;
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
 const GITHUB_OWNER = process.env.GITHUB_OWNER;
 const GITHUB_REPO = process.env.GITHUB_REPO;
+
 const EXTRACT_WORKFLOW = process.env.WORKFLOW_FILE || "extract-audio.yml";
-const UPLOAD_WORKFLOW = "upload-b2.yml";
-const EDIT_AUDIO_WORKFLOW = "edit-b2-audio.yml";
+const B2_WORKFLOW = "upload-b2.yml";
+const B2_EDIT_AUDIO_WORKFLOW = "edit-b2-audio.yml";
+const TIGRIS_WORKFLOW = "upload-tigris.yml";
+const TIGRIS_EDIT_AUDIO_WORKFLOW = "edit-tigris-audio.yml";
 const ADMIN_ID = (process.env.ADMIN_ID || "").trim();
 
 const B2_LIMIT_GB = 9.8;
 const TIGRIS_MAX_GB = 5.0;
 const TIGRIS_LIMIT_GB = 4.85;
 const TIGRIS_ENDPOINT = "https://t3.storage.dev";
+const BUCKET_TIMEOUT_SEC = 60;
 
 const B2_ACCOUNTS_FILE = ".b2_accounts.enc";
 const TIGRIS_ACCOUNTS_FILE = ".tigris_accounts.enc";
@@ -37,6 +41,7 @@ const TG_API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const userState = new Map();
 const jobQueue = [];
 const activeTrackJobs = new Map();
+const activeBucketJobs = new Map();
 let isProcessing = false;
 let currentJob = null;
 
@@ -246,12 +251,7 @@ async function loadB2Accounts() {
 }
 
 async function saveB2Accounts() {
-  b2AccountsSha = await saveEncryptedFile(
-    B2_ACCOUNTS_FILE,
-    b2Accounts,
-    b2AccountsSha,
-    "Update encrypted B2 accounts"
-  );
+  b2AccountsSha = await saveEncryptedFile(B2_ACCOUNTS_FILE, b2Accounts, b2AccountsSha, "Update encrypted B2 accounts");
 }
 
 async function loadTigrisAccounts() {
@@ -318,13 +318,17 @@ async function listTigrisFiles(acc) {
   }
 }
 
-async function pickBestFitTigrisAccount(neededGB) {
-  if (tigrisAccounts.length === 0) await loadTigrisAccounts();
-  const statuses = await Promise.all(tigrisAccounts.map(listTigrisFiles));
+function getBestFitFromStatuses(statuses, neededGB) {
   const candidates = statuses
     .filter((a) => a.ok && a.freeGB >= neededGB)
     .sort((a, b) => a.freeGB - b.freeGB);
-  return { selected: candidates[0] || null, statuses };
+  return candidates[0] || null;
+}
+
+async function pickBestFitTigrisAccount(neededGB) {
+  if (tigrisAccounts.length === 0) await loadTigrisAccounts();
+  const statuses = await Promise.all(tigrisAccounts.map(listTigrisFiles));
+  return { selected: getBestFitFromStatuses(statuses, neededGB), statuses };
 }
 
 async function renameTigrisFile(acc, oldKey, newKey) {
@@ -355,6 +359,43 @@ async function deleteTigrisFile(acc, key) {
   );
 }
 
+function buildTigrisBucketSelectUI(bj) {
+  const buttons = bj.statuses.map((a, idx) => {
+    if (!a.ok) {
+      return [{ text: `❌ ${a.name} (${a.bucket}) • Error`, callback_data: `pick_tgb_err_${bj.jobId}_${idx}` }];
+    }
+    if (a.freeGB >= bj.neededGB) {
+      return [
+        {
+          text: `✅ ${a.name} (${a.bucket}) • ${a.usedGB}/${TIGRIS_MAX_GB} GB (${a.freeGB} GB free)`,
+          callback_data: `pick_tgb_sel_${bj.jobId}_${idx}`,
+          style: "success",
+        },
+      ];
+    }
+    return [
+      {
+        text: `🔴 ${a.name} (${a.bucket}) • Space Ledu (${a.freeGB} GB free)`,
+        callback_data: `pick_tgb_full_${bj.jobId}_${idx}`,
+      },
+    ];
+  });
+
+  buttons.push([
+    { text: "🤖 Auto Best-Fit", callback_data: `pick_tgb_auto_${bj.jobId}`, style: "primary" },
+    { text: "❌ Cancel Upload", callback_data: `pick_tgb_cancel_${bj.jobId}`, style: "danger" },
+  ]);
+
+  const text =
+    `🪣 <b>Select Tigris Bucket for Upload</b>\n` +
+    `<blockquote>🎬 <b>${esc(bj.movieTitle)}</b>\n` +
+    `📦 Exact Size: <b>${bj.neededGB} GB</b></blockquote>\n` +
+    `Kindha bucket select cheyandi:\n` +
+    `⏳ <i>${BUCKET_TIMEOUT_SEC} seconds lo select cheyakapothe bot automatic ga set ayye Best-Fit bucket lo upload chesthundi.</i>`;
+
+  return { text, buttons };
+}
+
 function buildTigrisFileBrowserUI(st) {
   const PAGE_SIZE = 8;
   const q = (st.query || "").trim().toLowerCase();
@@ -379,22 +420,16 @@ function buildTigrisFileBrowserUI(st) {
   if (safePage < totalPages - 1) navRow.push({ text: "Next ➡️", callback_data: `tg_p_${safePage + 1}`, style: "primary" });
   if (navRow.length) buttons.push(navRow);
 
-  const toolRow = [
+  buttons.push([
     { text: "🔄 Refresh", callback_data: `tg_login_${st.accIdx}`, style: "primary" },
     { text: q ? "❌ Clear Search" : "🔍 Search", callback_data: q ? "tg_clr_search" : "tg_search" },
-  ];
-  buttons.push(toolRow);
+  ]);
   buttons.push([
     { text: "🔑 Account Info", callback_data: `tg_acc_${st.accIdx}` },
     { text: "⬅️ Main Menu", callback_data: "cancel" },
   ]);
 
-  const alertTag =
-    st.usedGB >= TIGRIS_LIMIT_GB
-      ? " 🔴 FULL"
-      : st.pct >= 80
-      ? " ⚠️ LOW SPACE"
-      : " 🟢";
+  const alertTag = st.usedGB >= TIGRIS_LIMIT_GB ? " 🔴 FULL" : st.pct >= 80 ? " ⚠️ LOW SPACE" : " 🟢";
 
   let text =
     `📂 <b>Tigris Files — ${esc(st.acc.name)}</b>${alertTag}\n` +
@@ -402,15 +437,13 @@ function buildTigrisFileBrowserUI(st) {
     `📊 Storage: <b>${st.usedGB} / ${TIGRIS_MAX_GB} GB</b> (${st.pct}%) • Free: <b>${st.freeGB} GB</b>\n` +
     `📄 Files: <b>${st.files.length}</b> • Page ${safePage + 1}/${totalPages}</blockquote>`;
 
-  if (q) {
-    text += `\n🔍 Search: <code>${esc(st.query)}</code> (${indexed.length} found)`;
-  }
+  if (q) text += `\n🔍 Search: <code>${esc(st.query)}</code> (${indexed.length} found)`;
   text += `\nRename / Audio Edit / Delete cheyadaniki file click chey:`;
 
   return { text, buttons };
 }
 
-// ================= B2 HELPERS (UNCHANGED) =================
+// ================= B2 HELPERS =================
 async function checkAccountStorage(acc) {
   try {
     const authStr = Buffer.from(`${acc.keyId}:${acc.appKey}`).toString("base64");
@@ -612,8 +645,12 @@ async function updateOrSend(chatId, state, text, buttons = null) {
   return sent;
 }
 
-function answerCallback(callbackQueryId, text = "") {
-  return tgCall("answerCallbackQuery", { callback_query_id: callbackQueryId, text }).catch(() => {});
+function answerCallback(callbackQueryId, text = "", showAlert = false) {
+  return tgCall("answerCallbackQuery", {
+    callback_query_id: callbackQueryId,
+    text,
+    show_alert: showAlert,
+  }).catch(() => {});
 }
 
 // --- GitHub Actions Helpers ---
@@ -692,6 +729,9 @@ async function cancelAllJobs(chatId, msgId = null) {
   for (const [, tj] of activeTrackJobs) {
     if (tj.chatId === chatId) tj.status = "cancelled";
   }
+  for (const [, bj] of activeBucketJobs) {
+    if (bj.chatId === chatId) bj.status = "cancelled";
+  }
   const clearedQueue = jobQueue.length;
   jobQueue.length = 0;
   isProcessing = false;
@@ -739,45 +779,28 @@ function buildTrackMenuUI(tj) {
     const isKept = tj.keepIndices.includes(tr.index);
     return [
       isKept
-        ? {
-            text: `🗑 Remove: ${tr.lang} (${tr.desc})`,
-            callback_data: `ask_rm_tr_${tj.jobId}_${tr.index}`,
-          }
-        : {
-            text: `♻️ Restore: ${tr.lang} (${tr.desc})`,
-            callback_data: `restore_tr_${tj.jobId}_${tr.index}`,
-            style: "success",
-          },
+        ? { text: `🗑 Remove: ${tr.lang} (${tr.desc})`, callback_data: `ask_rm_tr_${tj.jobId}_${tr.index}` }
+        : { text: `♻️ Restore: ${tr.lang} (${tr.desc})`, callback_data: `restore_tr_${tj.jobId}_${tr.index}`, style: "success" },
     ];
   });
 
   if (extraCount > 0) {
-    buttons.push([
-      {
-        text: `🗑 Clear New Audios (${extraCount})`,
-        callback_data: `ask_clr_ext_${tj.jobId}`,
-        style: "danger",
-      },
-    ]);
+    buttons.push([{ text: `🗑 Clear New Audios (${extraCount})`, callback_data: `ask_clr_ext_${tj.jobId}`, style: "danger" }]);
   }
 
   buttons.push([
     {
-      text: tj.isB2Edit ? `🚀 Confirm & Update ${provLabel}` : `🚀 Confirm & Upload (${provLabel})`,
+      text: tj.isB2Edit ? `🚀 Confirm & Update ${provLabel}` : `🚀 Confirm & Next (${provLabel})`,
       callback_data: `confirm_tr_${tj.jobId}`,
       style: "success",
     },
-    {
-      text: "❌ Cancel Job",
-      callback_data: `cancel_tr_${tj.jobId}`,
-      style: "danger",
-    },
+    { text: "❌ Cancel Job", callback_data: `cancel_tr_${tj.jobId}`, style: "danger" },
   ]);
 
   return { text, buttons };
 }
 
-// --- Auto-Queue Processor (Supports BOTH Tigris 5GB & B2 10GB) ---
+// --- Auto-Queue Processor (Tigris Manual Select + Timeout Auto / B2 Auto Best-Fit) ---
 async function processQueue() {
   if (isProcessing || jobQueue.length === 0) return;
 
@@ -785,10 +808,15 @@ async function processQueue() {
   const job = jobQueue.shift();
   currentJob = job;
   const isTigris = job.provider === "tigris";
-  const provName = isTigris ? "Tigris" : "B2";
-  const capGB = isTigris ? TIGRIS_MAX_GB : 10;
 
   try {
+    const baseUrl = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
+    const callbackUrl = baseUrl ? `${baseUrl}/job-done/${BOT_TOKEN}` : "";
+    const jobId = crypto.randomBytes(4).toString("hex");
+    const isMagnet = Boolean(job.magnetLink);
+    const isDirect = Boolean(job.directUrl);
+    const isRemote = isMagnet || isDirect;
+
     if (isTigris) {
       if (tigrisAccounts.length === 0) await loadTigrisAccounts();
       if (tigrisAccounts.length === 0) {
@@ -797,82 +825,109 @@ async function processQueue() {
         currentJob = null;
         return processQueue();
       }
-    } else {
-      if (b2Accounts.length === 0) await loadB2Accounts();
-      if (b2Accounts.length === 0) {
-        await sendMsg(job.chatId, "❌ B2 accounts emi add cheyyaledu! Mundhu <b>➕ Add B2</b> click chey.", MAIN_MENU_BTN);
+
+      const { selected: anySpace, statuses } = await pickBestFitTigrisAccount(0.1);
+      if (!anySpace) {
+        const summary = statuses
+          .map((a) =>
+            a.ok
+              ? `• <b>${a.name}</b> (${esc(a.bucket)}): ${a.usedGB}/${TIGRIS_MAX_GB} GB (${a.freeGB} GB free)`
+              : `• <b>${a.name}</b>: ❌ ${esc(a.error)}`
+          )
+          .join("\n");
+        await sendMsg(
+          job.chatId,
+          `🚨 <b>Tigris Storage Full Alert!</b>\n\n<blockquote>${summary}</blockquote>\n👉 Kotha Tigris account add chey (/addtigris).`
+        );
         isProcessing = false;
         currentJob = null;
         return processQueue();
       }
+
+      const gh = await triggerWorkflow(TIGRIS_WORKFLOW, {
+        job_id: jobId,
+        chat_id: String(job.chatId),
+        movie_msg_id: job.movieMsgId ? String(job.movieMsgId) : "",
+        magnet_link: job.magnetLink || "",
+        direct_url: job.directUrl || "",
+        movie_title: job.movieTitle,
+        tigris_access_key: "SELECT",
+        tigris_secret_key: "SELECT",
+        tigris_bucket: "SELECT",
+        bot_base_url: baseUrl,
+        callback_url: callbackUrl,
+      });
+
+      if (gh.ok) {
+        const srcLabel = isDirect ? "🔗 Cloud / Direct Link (16x)" : isMagnet ? "🧲 Magnet Link" : "📁 Telegram File";
+        await sendMsg(
+          job.chatId,
+          `🚀 <b>Tigris Download Started!</b>\n` +
+            `<blockquote>🎬 <b>${esc(job.movieTitle)}</b>\n` +
+            `📥 Source: <b>${srcLabel}</b>\n` +
+            `🪣 Bucket: <b>Manual Select</b> <i>(Remux tarvata bucket select menu vasthundi • ${BUCKET_TIMEOUT_SEC}s timeout ayithe auto best-fit)</i></blockquote>\n` +
+            `⏳ Download avvagane audio tracks menu chupistha...`
+        );
+      } else {
+        await sendMsg(job.chatId, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
+        isProcessing = false;
+        currentJob = null;
+        return processQueue();
+      }
+      return;
     }
 
-    const isMagnet = Boolean(job.magnetLink);
-    const isDirect = Boolean(job.directUrl);
-    const isRemote = isMagnet || isDirect;
+    // --- Backblaze B2 Queue Flow ---
+    if (b2Accounts.length === 0) await loadB2Accounts();
+    if (b2Accounts.length === 0) {
+      await sendMsg(job.chatId, "❌ B2 accounts emi add cheyyaledu! Mundhu <b>➕ Add B2</b> click chey.", MAIN_MENU_BTN);
+      isProcessing = false;
+      currentJob = null;
+      return processQueue();
+    }
+
     const hdGB = (job.fileSize || 0) / 1024 ** 3;
     const neededGB = isRemote ? 0.2 : Number((hdGB * 1.05).toFixed(2));
-
-    const { selected, statuses } = isTigris
-      ? await pickBestFitTigrisAccount(neededGB)
-      : await pickBestFitAccount(neededGB);
+    const { selected, statuses } = await pickBestFitAccount(neededGB);
 
     if (!selected) {
       const summary = statuses
         .map((a) =>
           a.ok
-            ? `• <b>${a.name}</b> (${esc(a.bucket)}): ${a.usedGB}/${capGB} GB (${a.freeGB} GB free)`
+            ? `• <b>${a.name}</b> (${esc(a.bucket)}): ${a.usedGB}/10 GB (${a.freeGB} GB free)`
             : `• <b>${a.name}</b>: ❌ ${esc(a.error)}`
         )
         .join("\n");
-
       await sendMsg(
         job.chatId,
-        `🚨 <b>${provName} Storage Full Alert!</b>\n\n` +
-          `🎬 Movie: <b>${esc(job.movieTitle)}</b>\n` +
-          `📦 Space Needed: <b>${isRemote ? "No free space left" : `~${neededGB} GB`}</b>\n\n` +
-          `<blockquote>${summary}</blockquote>\n` +
-          `👉 Kotha ${provName} account add chey (${isTigris ? "/addtigris" : "/addb2"}).`
+        `🚨 <b>B2 Storage Full Alert!</b>\n\n🎬 Movie: <b>${esc(job.movieTitle)}</b>\n<blockquote>${summary}</blockquote>\n👉 Kotha B2 account add chey (/addb2).`
       );
       isProcessing = false;
       currentJob = null;
       return processQueue();
     }
 
-    const baseUrl = (process.env.RENDER_EXTERNAL_URL || "").replace(/\/$/, "");
-    const callbackUrl = baseUrl ? `${baseUrl}/job-done/${BOT_TOKEN}` : "";
-    const jobId = crypto.randomBytes(4).toString("hex");
-
-    const gh = await triggerWorkflow(UPLOAD_WORKFLOW, {
+    const gh = await triggerWorkflow(B2_WORKFLOW, {
       job_id: jobId,
       chat_id: String(job.chatId),
       movie_msg_id: job.movieMsgId ? String(job.movieMsgId) : "",
       magnet_link: job.magnetLink || "",
       direct_url: job.directUrl || "",
       movie_title: job.movieTitle,
-      storage_type: isTigris ? "tigris" : "b2",
-      b2_key_id: isRemote ? "AUTO" : isTigris ? selected.accessKeyId : selected.keyId,
-      b2_app_key: isRemote ? "AUTO" : isTigris ? selected.secretAccessKey : selected.appKey,
+      b2_key_id: isRemote ? "AUTO" : selected.keyId,
+      b2_app_key: isRemote ? "AUTO" : selected.appKey,
       b2_bucket: isRemote ? "AUTO" : selected.bucket,
       bot_base_url: baseUrl,
       callback_url: callbackUrl,
     });
 
     if (gh.ok) {
-      let routeInfo = "";
-      if (isDirect) {
-        routeInfo = `📥 Source: <b>🔗 Cloud / Direct Link (16x)</b>\n☁️ ${provName}: <b>Auto Best-Fit (${capGB} GB)</b>`;
-      } else if (isMagnet) {
-        routeInfo = `📥 Source: <b>🧲 Magnet Link</b>\n☁️ ${provName}: <b>Auto Best-Fit (${capGB} GB)</b>`;
-      } else {
-        routeInfo = `📥 Source: <b>📁 Telegram File</b>\n☁️ ${provName}: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n📊 Storage: <b>${selected.usedGB}/${capGB} GB</b> • <b>${selected.freeGB} GB free</b>`;
-      }
-
+      const routeInfo = isRemote
+        ? `📥 Source: <b>${isDirect ? "🔗 Cloud / Direct Link" : "🧲 Magnet Link"}</b>\n☁️ B2: <b>Auto Best-Fit (10 GB)</b>`
+        : `📥 Source: <b>📁 Telegram File</b>\n☁️ B2: <b>${selected.name}</b> (<code>${esc(selected.bucket)}</code>)\n📊 Storage: <b>${selected.usedGB}/10 GB</b> • <b>${selected.freeGB} GB free</b>`;
       await sendMsg(
         job.chatId,
-        `🚀 <b>Auto-Routed to ${provName} &amp; Downloading!</b>\n` +
-          `<blockquote>🎬 <b>${esc(job.movieTitle)}</b>\n${routeInfo}</blockquote>\n` +
-          `⏳ Download avvagane audio tracks menu chupistha...`
+        `🚀 <b>Auto-Routed to B2 &amp; Downloading!</b>\n<blockquote>🎬 <b>${esc(job.movieTitle)}</b>\n${routeInfo}</blockquote>\n⏳ Download avvagane audio tracks menu chupistha...`
       );
     } else {
       await sendMsg(job.chatId, `❌ GitHub Trigger Failed:\n<code>${esc(gh.error)}</code>`);
@@ -921,11 +976,11 @@ const MAIN_MENU_BTN = [
 const CANCEL_EXTRACT_BTN = [[{ text: "🛑 Cancel Extract", callback_data: "cancel_extract", style: "danger" }]];
 
 const TIGRIS_UPLOAD_PROMPT =
-  "⚡ <b>Smart Tigris Upload Mode ON! (5 GB Fill-First)</b>\n" +
+  "⚡ <b>Tigris Upload Mode ON!</b>\n" +
   "<blockquote>📁 <b>Movie File</b> (up to 4 GB)\n" +
   "🧲 <b>Magnet Link</b>\n" +
   "🔗 <b>All Cloud / Direct Links</b> (R2, Instant, Pixeldrain, Gofile, GDrive, GDFlix, etc.)</blockquote>\n" +
-  "<i>Download ayyaka audio tracks menu chupistha — auto-rename ayyi 5 GB free space unna Tigris bucket lo upload avuthundi!</i>";
+  `<i>Audio remux ayyaka Tigris bucket select cheskune menu vasthundi — ${BUCKET_TIMEOUT_SEC}s lo select cheyakapothe bot automatic ga set ayye bucket lo upload chesthundi!</i>`;
 
 const B2_PROMPT_TEXT =
   "☁️ <b>Smart B2 Upload Mode ON! (10 GB Fill-First)</b>\n" +
@@ -984,9 +1039,7 @@ function getTigrisAccountsUI() {
   ]);
   buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
   return {
-    text:
-      `🔐 <b>Saved Tigris Accounts (${tigrisAccounts.length})</b>\n\n` +
-      `Login chesi files edit/delete cheyadaniki account select chey:`,
+    text: `🔐 <b>Saved Tigris Accounts (${tigrisAccounts.length})</b>\n\nLogin chesi files edit/delete cheyadaniki account select chey:`,
     buttons,
   };
 }
@@ -1010,6 +1063,49 @@ function getTigrisAccountPanelUI(acc, idx) {
       ],
     ],
   };
+}
+
+async function renderTigrisStorage(chatId, msgId = null) {
+  if (!tigrisAccounts.length) await loadTigrisAccounts();
+  if (!tigrisAccounts.length) {
+    const btns = [
+      [{ text: "➕ Add Tigris", callback_data: "add_tigris", style: "success" }],
+      [{ text: "⬅️ Back", callback_data: "cancel" }],
+    ];
+    return msgId
+      ? editMsg(chatId, msgId, "❌ No Tigris accounts added yet.", btns)
+      : sendMsg(chatId, "❌ No Tigris accounts added yet.", btns);
+  }
+  let targetMsgId = msgId;
+  if (targetMsgId) {
+    await editMsg(chatId, targetMsgId, "⏳ <b>Checking live Tigris storage...</b>");
+  } else {
+    const wait = await sendMsg(chatId, "⏳ <b>Checking live Tigris storage...</b>");
+    targetMsgId = wait?.result?.message_id;
+  }
+
+  const statuses = await Promise.all(tigrisAccounts.map(listTigrisFiles));
+  let totalUsed = 0;
+  const alerts = [];
+  const lines = statuses.map((a) => {
+    if (!a.ok) return `🔴 <b>${a.name}</b>: ❌ ${esc(a.error)}`;
+    totalUsed += a.usedGB;
+    const icon = a.usedGB >= TIGRIS_LIMIT_GB ? "🔴" : a.pct >= 80 ? "🟡" : "🟢";
+    if (a.usedGB >= TIGRIS_LIMIT_GB) alerts.push(`• ${a.name} FULL (${a.usedGB}/${TIGRIS_MAX_GB} GB)`);
+    else if (a.pct >= 80) alerts.push(`• ${a.name} ${a.pct}% used (${a.freeGB} GB free)`);
+    return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB}/${TIGRIS_MAX_GB} GB</b> | Free: <b>${a.freeGB} GB</b> (${a.fileCount} files)`;
+  });
+  const totalCap = tigrisAccounts.length * TIGRIS_MAX_GB;
+  let out = `📊 <b>Live Tigris Storage (${tigrisAccounts.length} Accounts)</b>\n\n<blockquote>${lines.join("\n\n")}</blockquote>\n<b>Total:</b> ${totalUsed.toFixed(2)} / ${totalCap} GB`;
+  if (alerts.length) out += `\n\n🚨 <b>Limit Alerts:</b>\n${alerts.join("\n")}`;
+
+  return editMsg(chatId, targetMsgId, out, [
+    [
+      { text: "🔄 Refresh", callback_data: "tigris_storage", style: "primary" },
+      { text: "🔐 Accounts", callback_data: "tigris_accounts" },
+    ],
+    [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
+  ]);
 }
 
 // ================= ROUTES =================
@@ -1047,30 +1143,105 @@ app.post(`/pick-b2-bucket/${BOT_TOKEN}`, async (req, res) => {
   }
 });
 
-app.post(`/pick-tigris-bucket/${BOT_TOKEN}`, async (req, res) => {
+// --- Tigris Interactive Bucket Select + Timeout Auto Fallback ---
+app.post(`/tigris-bucket-select/${BOT_TOKEN}`, async (req, res) => {
   try {
-    const neededGB = Number(req.body?.needed_gb || 0);
-    const { selected, statuses } = await pickBestFitTigrisAccount(neededGB);
-    if (!selected) {
+    const { job_id, chat_id, movie_title, needed_gb } = req.body;
+    const neededGB = Number(needed_gb || 0);
+    if (tigrisAccounts.length === 0) await loadTigrisAccounts();
+    const statuses = await Promise.all(tigrisAccounts.map(listTigrisFiles));
+    const best = getBestFitFromStatuses(statuses, neededGB);
+
+    if (!best) {
       const summary = statuses.map((a) =>
         a.ok
           ? `${a.name} (${a.bucket}): ${a.usedGB}/${TIGRIS_MAX_GB} GB (${a.freeGB} GB free)`
           : `${a.name}: ${a.error}`
       );
-      return res.json({ ok: false, error: "Tigris Storage Full", summary });
+      return res.json({ ok: false, full: true, summary });
     }
-    return res.json({
-      ok: true,
-      name: selected.name,
-      bucket: selected.bucket,
-      keyId: selected.accessKeyId,
-      appKey: selected.secretAccessKey,
-      usedGB: selected.usedGB,
-      freeGB: selected.freeGB,
-    });
+
+    const bj = {
+      jobId: job_id,
+      chatId: Number(chat_id),
+      movieTitle: movie_title,
+      neededGB,
+      statuses,
+      status: "waiting",
+      mode: null,
+      selected: null,
+      promptMsgId: null,
+    };
+
+    const ui = buildTigrisBucketSelectUI(bj);
+    const sent = await sendMsg(bj.chatId, ui.text, ui.buttons);
+    bj.promptMsgId = sent?.result?.message_id;
+    activeBucketJobs.set(job_id, bj);
+    return res.json({ ok: true });
   } catch (err) {
+    console.error("Tigris Bucket Select Error:", err);
     return res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+app.get(`/tigris-bucket-decision/${BOT_TOKEN}/:jobId`, async (req, res) => {
+  const jobId = req.params.jobId;
+  const bj = activeBucketJobs.get(jobId);
+  if (!bj) return res.json({ status: "cancelled" });
+
+  if (bj.status === "selected" && bj.selected) {
+    const a = bj.selected;
+    return res.json({
+      status: "selected",
+      mode: bj.mode || "manual",
+      name: a.name,
+      bucket: a.bucket,
+      keyId: a.accessKeyId,
+      appKey: a.secretAccessKey,
+      usedGB: a.usedGB,
+      freeGB: a.freeGB,
+    });
+  }
+
+  if (bj.status === "cancelled") {
+    return res.json({ status: "cancelled" });
+  }
+
+  // Timeout reached -> Auto pick Best-Fit bucket
+  if (req.query.timeout === "1") {
+    const best = getBestFitFromStatuses(bj.statuses, bj.neededGB);
+    if (!best) {
+      bj.status = "cancelled";
+      return res.json({ status: "full" });
+    }
+    bj.status = "selected";
+    bj.mode = "timeout_auto";
+    bj.selected = best;
+    if (bj.promptMsgId) {
+      await editMsg(
+        bj.chatId,
+        bj.promptMsgId,
+        `⏱ <b>Selection Timed Out (${BUCKET_TIMEOUT_SEC}s)!</b>\n` +
+          `<blockquote>🤖 Bot automatic ga set ayye bucket pick chesindi:\n` +
+          `🪣 <b>${esc(best.name)}</b> (<code>${esc(best.bucket)}</code>)\n` +
+          `📊 ${best.usedGB}/${TIGRIS_MAX_GB} GB used • ${best.freeGB} GB free</blockquote>\n` +
+          `🚀 Upload start avuthundi...`
+      ).catch(() => {});
+    }
+    setTimeout(() => activeBucketJobs.delete(jobId), 30000);
+    return res.json({
+      status: "selected",
+      mode: "timeout_auto",
+      name: best.name,
+      bucket: best.bucket,
+      keyId: best.accessKeyId,
+      appKey: best.secretAccessKey,
+      usedGB: best.usedGB,
+      freeGB: best.freeGB,
+    });
+  }
+
+  return res.json({ status: "waiting" });
 });
 
 app.post(`/track-select/${BOT_TOKEN}`, async (req, res) => {
@@ -1139,11 +1310,80 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         const jobId = data.replace("confirm_tr_", "");
         const tj = activeTrackJobs.get(jobId);
         if (tj && tj.keepIndices.length === 0 && tj.extraAudioIds.length === 0) {
-          return answerCallback(cb.id, "⚠️ At least 1 audio track select chey!");
+          return answerCallback(cb.id, "⚠️ At least 1 audio track select chey!", true);
         }
       }
 
+      if (data.startsWith("pick_tgb_full_")) {
+        return answerCallback(cb.id, "⚠️ Ee bucket lo saripada space ledu! Vere green bucket select chey.", true);
+      }
+
+      if (data.startsWith("pick_tgb_err_")) {
+        return answerCallback(cb.id, "❌ Ee bucket connection fail ayyindi. Vere bucket select chey.", true);
+      }
+
       await answerCallback(cb.id);
+
+      // --- Tigris Bucket Selection Callbacks ---
+      if (data.startsWith("pick_tgb_sel_")) {
+        const [, , , jobId, idxStr] = data.split("_");
+        const idx = parseInt(idxStr, 10);
+        const bj = activeBucketJobs.get(jobId);
+        if (!bj || bj.status !== "waiting") {
+          return editMsg(chatId, msgId, "⚠️ Bucket selection already completed or expired.");
+        }
+        const chosen = bj.statuses[idx];
+        if (!chosen || !chosen.ok || chosen.freeGB < bj.neededGB) {
+          return sendMsg(chatId, "⚠️ Selected bucket lo space ledu.");
+        }
+        bj.status = "selected";
+        bj.mode = "manual";
+        bj.selected = chosen;
+        setTimeout(() => activeBucketJobs.delete(jobId), 30000);
+        return editMsg(
+          chatId,
+          msgId,
+          `✅ <b>Bucket Selected!</b>\n` +
+            `<blockquote>🎬 <b>${esc(bj.movieTitle)}</b> (${bj.neededGB} GB)\n` +
+            `🪣 <b>${esc(chosen.name)}</b> (<code>${esc(chosen.bucket)}</code>)\n` +
+            `📊 ${chosen.usedGB}/${TIGRIS_MAX_GB} GB used • ${chosen.freeGB} GB free</blockquote>\n` +
+            `🚀 Tigris upload start avuthundi...`
+        );
+      }
+
+      if (data.startsWith("pick_tgb_auto_")) {
+        const jobId = data.replace("pick_tgb_auto_", "");
+        const bj = activeBucketJobs.get(jobId);
+        if (!bj || bj.status !== "waiting") {
+          return editMsg(chatId, msgId, "⚠️ Bucket selection already completed or expired.");
+        }
+        const best = getBestFitFromStatuses(bj.statuses, bj.neededGB);
+        if (!best) {
+          bj.status = "cancelled";
+          return editMsg(chatId, msgId, "🚨 Saripada space unna bucket ledu.");
+        }
+        bj.status = "selected";
+        bj.mode = "auto";
+        bj.selected = best;
+        setTimeout(() => activeBucketJobs.delete(jobId), 30000);
+        return editMsg(
+          chatId,
+          msgId,
+          `🤖 <b>Auto Best-Fit Selected!</b>\n` +
+            `<blockquote>🎬 <b>${esc(bj.movieTitle)}</b> (${bj.neededGB} GB)\n` +
+            `🪣 <b>${esc(best.name)}</b> (<code>${esc(best.bucket)}</code>)\n` +
+            `📊 ${best.usedGB}/${TIGRIS_MAX_GB} GB used • ${best.freeGB} GB free</blockquote>\n` +
+            `🚀 Tigris upload start avuthundi...`
+        );
+      }
+
+      if (data.startsWith("pick_tgb_cancel_")) {
+        const jobId = data.replace("pick_tgb_cancel_", "");
+        const bj = activeBucketJobs.get(jobId);
+        if (bj) bj.status = "cancelled";
+        setTimeout(() => activeBucketJobs.delete(jobId), 30000);
+        return editMsg(chatId, msgId, "🛑 <b>Tigris Upload Cancelled!</b>\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
+      }
 
       // --- Tigris Accounts, Login, Browse, Rename, Edit Audio, Delete ---
       if (data === "tigris_accounts") {
@@ -1163,37 +1403,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (data === "tigris_storage") {
-        if (!tigrisAccounts.length) await loadTigrisAccounts();
-        if (!tigrisAccounts.length) {
-          return editMsg(chatId, msgId, "❌ No Tigris accounts added yet.", [
-            [{ text: "➕ Add Tigris", callback_data: "add_tigris", style: "success" }],
-            [{ text: "⬅️ Back", callback_data: "cancel" }],
-          ]);
-        }
-        await editMsg(chatId, msgId, "⏳ <b>Checking live Tigris storage...</b>");
-        const statuses = await Promise.all(tigrisAccounts.map(listTigrisFiles));
-        let totalUsed = 0;
-        const alerts = [];
-        const lines = statuses.map((a) => {
-          if (!a.ok) return `🔴 <b>${a.name}</b>: ❌ ${esc(a.error)}`;
-          totalUsed += a.usedGB;
-          const icon = a.usedGB >= TIGRIS_LIMIT_GB ? "🔴" : a.pct >= 80 ? "🟡" : "🟢";
-          if (a.usedGB >= TIGRIS_LIMIT_GB) alerts.push(`• ${a.name} FULL (${a.usedGB}/${TIGRIS_MAX_GB} GB)`);
-          else if (a.pct >= 80) alerts.push(`• ${a.name} ${a.pct}% used (${a.freeGB} GB free)`);
-          return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB}/${TIGRIS_MAX_GB} GB</b> | Free: <b>${a.freeGB} GB</b> (${a.fileCount} files)`;
-        });
-        const totalCap = tigrisAccounts.length * TIGRIS_MAX_GB;
-        let out = `📊 <b>Live Tigris Storage (${tigrisAccounts.length} Accounts)</b>\n\n<blockquote>${lines.join("\n\n")}</blockquote>\n<b>Total:</b> ${totalUsed.toFixed(2)} / ${totalCap} GB`;
-        if (alerts.length) {
-          out += `\n\n🚨 <b>Limit Alerts:</b>\n${alerts.join("\n")}`;
-        }
-        return editMsg(chatId, msgId, out, [
-          [
-            { text: "🔄 Refresh", callback_data: "tigris_storage", style: "primary" },
-            { text: "🔐 Accounts", callback_data: "tigris_accounts" },
-          ],
-          [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
-        ]);
+        return renderTigrisStorage(chatId, msgId);
       }
 
       if (data.startsWith("tg_acc_")) {
@@ -1329,6 +1539,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
             { text: "⬅️ Back to Files", callback_data: `tg_p_${st.page || 0}` },
           ],
         ];
+        // No file URLs / links shown
         return editMsg(
           chatId,
           msgId,
@@ -1350,9 +1561,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `✏️ <b>Rename Tigris File</b>\n\n` +
-            `Current Name:\n<code>${esc(oldKey)}</code>\n\n` +
-            `Kotha full file name pampu (same extension tho, e.g. <code>.mkv</code>):`,
+          `✏️ <b>Rename Tigris File</b>\n\nCurrent Name:\n<code>${esc(oldKey)}</code>\n\nKotha full file name pampu (e.g. <code>.mkv</code>):`,
           [[{ text: "↩️ Cancel", callback_data: `tg_f_${fileIdx}` }]]
         );
       }
@@ -1365,9 +1574,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(
           chatId,
           msgId,
-          `⚠️ <b>Permanent Delete Confirmation</b>\n\n` +
-            `<blockquote>📄 <code>${esc(f.key)}</code>\n📦 Size: ${fmtSize(f.sizeBytes)}</blockquote>\n` +
-            `Tigris nundi permanent ga delete cheyala?`,
+          `⚠️ <b>Permanent Delete Confirmation</b>\n\n<blockquote>📄 <code>${esc(f.key)}</code>\n📦 Size: ${fmtSize(f.sizeBytes)}</blockquote>\nTigris nundi permanent ga delete cheyala?`,
           [
             [
               { text: "🔥 Yes, Delete", callback_data: `tg_do_del_${fileIdx}`, style: "danger" },
@@ -1420,14 +1627,13 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
             `⏳ Tigris nunchi download chesi existing audios scan chestunna...`
         );
 
-        const gh = await triggerWorkflow(EDIT_AUDIO_WORKFLOW, {
+        const gh = await triggerWorkflow(TIGRIS_EDIT_AUDIO_WORKFLOW, {
           job_id: jobId,
           chat_id: String(chatId),
-          storage_type: "tigris",
-          b2_file_name: f.key,
-          b2_key_id: acc.accessKeyId,
-          b2_app_key: acc.secretAccessKey,
-          b2_bucket: acc.bucket,
+          tigris_file_name: f.key,
+          tigris_access_key: acc.accessKeyId,
+          tigris_secret_key: acc.secretAccessKey,
+          tigris_bucket: acc.bucket,
           bot_base_url: baseUrl,
         });
 
@@ -1447,7 +1653,6 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(chatId, msgId, ui.text, ui.buttons);
       }
 
-      // --- Cancel Extract Workflow Only ---
       if (data === "cancel_extract") {
         await editMsg(chatId, msgId, "⏳ <b>Cancelling Extraction...</b>");
         const stopped = await cancelWorkflowRuns(EXTRACT_WORKFLOW);
@@ -1528,10 +1733,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
             `⏳ B2 nunchi download chesi existing audios scan chestunna...`
         );
 
-        const gh = await triggerWorkflow(EDIT_AUDIO_WORKFLOW, {
+        const gh = await triggerWorkflow(B2_EDIT_AUDIO_WORKFLOW, {
           job_id: jobId,
           chat_id: String(chatId),
-          storage_type: "b2",
           b2_file_name: file.name,
           b2_key_id: acc.keyId,
           b2_app_key: acc.appKey,
@@ -1629,14 +1833,17 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         tj.status = "confirmed";
         userState.delete(chatId);
         setTimeout(() => activeTrackJobs.delete(jobId), 60000);
-        const provLabel = tj.provider === "tigris" ? "Tigris" : "B2";
+        const nextNote =
+          tj.provider === "tigris" && !tj.isB2Edit
+            ? "⚙️ Remuxing started... ayyaka Tigris bucket select menu vasthundi."
+            : `⚙️ Remuxing, Filename update &amp; ${tj.provider === "tigris" ? "Tigris" : "B2"} upload started...`;
         return editMsg(
           chatId,
           msgId,
           `✅ <b>Confirmed!</b>\n` +
             `<blockquote>🎬 <b>${esc(tj.movieTitle)}</b>\n` +
             `🎧 Kept Original: <b>${tj.keepIndices.length}</b> • Added New: <b>${tj.extraAudioIds.length}</b></blockquote>\n` +
-            `⚙️ Remuxing, Filename update &amp; ${provLabel} upload started...`
+            nextNote
         );
       }
 
@@ -1804,6 +2011,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return;
     }
 
+    if (text === "/tigrisstorage") {
+      return renderTigrisStorage(chatId);
+    }
+
     if (text === "/addb2") {
       const sent = await sendMsg(chatId, ADD_B2_STEP1_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
       userState.set(chatId, { mode: "wait_b2_key_id", promptMsgId: sent?.result?.message_id });
@@ -1821,6 +2032,62 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       const sent = await sendMsg(chatId, B2_PROMPT_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
       userState.set(chatId, { mode: "b2_wait_movie", promptMsgId: sent?.result?.message_id });
       return;
+    }
+
+    if (text === "/editb2") {
+      if (!b2Accounts.length) await loadB2Accounts();
+      if (!b2Accounts.length) return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
+      const buttons = b2Accounts.map((a, idx) => [
+        { text: `🪣 ${a.name} (${a.bucket})`, callback_data: `eb2_b_${idx}`, style: "primary" },
+      ]);
+      buttons.push([{ text: "⬅️ Main Menu", callback_data: "cancel" }]);
+      return sendMsg(chatId, "🎛 <b>Edit Audio on Existing B2 Movie</b>\n\nMovie e B2 bucket lo undo select chey:", buttons);
+    }
+
+    if (text === "/storage") {
+      if (!b2Accounts.length) await loadB2Accounts();
+      if (!b2Accounts.length) return sendMsg(chatId, "❌ No B2 accounts connected yet. Use /addb2 to add one.");
+      const wait = await sendMsg(chatId, "⏳ <b>Checking live B2 storage...</b>");
+      const statuses = await Promise.all(b2Accounts.map(checkAccountStorage));
+      const lines = statuses.map((a) => {
+        if (!a.ok) return `🔴 <b>${a.name}</b>: ❌ ${esc(a.error)}`;
+        const icon = a.freeGB < 1 ? "🔴" : a.freeGB < 3 ? "🟡" : "🟢";
+        return `${icon} <b>${a.name}</b> (<code>${esc(a.bucket)}</code>)\n   Used: <b>${a.usedGB} GB</b> | Free: <b>${a.freeGB} GB</b>`;
+      });
+      return editMsg(
+        chatId,
+        wait?.result?.message_id,
+        `📊 <b>Live B2 Storage (${b2Accounts.length} Accounts)</b>\n\n<blockquote>${lines.join("\n\n")}</blockquote>`,
+        [
+          [{ text: "🔄 Refresh", callback_data: "check_storage", style: "primary" }],
+          [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
+        ]
+      );
+    }
+
+    if (text === "/queue") {
+      const activeTxt = currentJob
+        ? `▶️ <b>Running (${currentJob.provider === "tigris" ? "Tigris" : "B2"}):</b> ${esc(currentJob.movieTitle)}\n\n`
+        : "💤 Currently idle.\n\n";
+      const qList = jobQueue.length
+        ? jobQueue
+            .map(
+              (j, i) =>
+                `${i + 1}. [${j.provider === "tigris" ? "Tigris" : "B2"}] ${j.directUrl ? "🔗 " : j.magnetLink ? "🧲 " : ""}${esc(j.movieTitle)}`
+            )
+            .join("\n")
+        : "Queue empty.";
+      return sendMsg(
+        chatId,
+        `📋 <b>Upload Queue Status</b>\n\n<blockquote>${activeTxt}<b>Waiting (${jobQueue.length}):</b>\n${qList}</blockquote>`,
+        [
+          [{ text: "🛑 Stop Running & Clear Queue", callback_data: "stop_all", style: "danger" }],
+          [
+            { text: "🔄 Refresh", callback_data: "check_queue", style: "primary" },
+            { text: "⬅️ Main Menu", callback_data: "cancel" },
+          ],
+        ]
+      );
     }
 
     const state = userState.get(chatId);
@@ -1893,8 +2160,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return updateOrSend(
           chatId,
           state,
-          `❌ <b>Tigris Verification Failed:</b> <code>${esc(check.error)}</code>\n\n` +
-            "Keys &amp; Bucket check chesi malli <b>Step 1/5 (Email)</b> nunchi pampu:",
+          `❌ <b>Tigris Verification Failed:</b> <code>${esc(check.error)}</code>\n\nKeys &amp; Bucket check chesi malli <b>Step 1/5 (Email)</b> nunchi pampu:`,
           [[{ text: "⬅️ Back", callback_data: "cancel" }]]
         );
       }
@@ -2113,6 +2379,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         processQueue();
         return;
       }
+
+      if (!state) {
+        return sendMsg(chatId, "⚠️ Mundhu option select chey:", MAIN_MENU_BTN);
+      }
     }
 
     // --- Direct / Cloud Link Handling ---
@@ -2156,6 +2426,10 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         );
         processQueue();
         return;
+      }
+
+      if (!state) {
+        return sendMsg(chatId, "⚠️ Mundhu option select chey:", MAIN_MENU_BTN);
       }
     }
   } catch (err) {
