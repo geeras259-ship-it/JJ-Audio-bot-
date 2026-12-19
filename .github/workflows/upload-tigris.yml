@@ -1,0 +1,1393 @@
+name: Telegram / Magnet / All Links to Tigris S3 (Interactive Audio + Manual Bucket)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+      chat_id:
+        required: true
+      movie_msg_id:
+        required: false
+        default: ""
+      magnet_link:
+        required: false
+        default: ""
+      direct_url:
+        required: false
+        default: ""
+      movie_title:
+        required: true
+      tigris_access_key:
+        required: true
+      tigris_secret_key:
+        required: true
+      tigris_bucket:
+        required: true
+      bot_base_url:
+        required: true
+      callback_url:
+        required: false
+        default: ""
+
+jobs:
+  upload-to-tigris:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Mask Temporary Tigris Keys
+        env:
+          ACCESS_KEY: ${{ inputs.tigris_access_key }}
+          SECRET_KEY: ${{ inputs.tigris_secret_key }}
+        run: |
+          if [ "$ACCESS_KEY" != "AUTO" ] && [ "$ACCESS_KEY" != "SELECT" ] && [ -n "$ACCESS_KEY" ]; then echo "::add-mask::$ACCESS_KEY"; fi
+          if [ "$SECRET_KEY" != "AUTO" ] && [ "$SECRET_KEY" != "SELECT" ] && [ -n "$SECRET_KEY" ]; then echo "::add-mask::$SECRET_KEY"; fi
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-telethon-rclone-lt-links-v2
+
+      - name: Install dependencies
+        run: pip install -q telethon cryptg FastTelethonhelper libtorrent requests beautifulsoup4 yt-dlp
+
+      - name: Install FFmpeg, aria2 & Rclone
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
+          curl -s https://rclone.org/install.sh | sudo bash
+
+      - name: Download, Audio Manager, Rename, Manual Bucket Select & Tigris Upload
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          JOB_ID: ${{ inputs.job_id }}
+          SRC_CHAT_ID: ${{ inputs.chat_id }}
+          MOVIE_MSG_ID: ${{ inputs.movie_msg_id }}
+          MAGNET_LINK: ${{ inputs.magnet_link }}
+          DIRECT_URL: ${{ inputs.direct_url }}
+          MOVIE_TITLE: ${{ inputs.movie_title }}
+          TIGRIS_ACCESS_KEY: ${{ inputs.tigris_access_key }}
+          TIGRIS_SECRET_KEY: ${{ inputs.tigris_secret_key }}
+          TIGRIS_BUCKET: ${{ inputs.tigris_bucket }}
+          BOT_BASE_URL: ${{ inputs.bot_base_url }}
+          CALLBACK_URL: ${{ inputs.callback_url }}
+        run: |
+          python3 -u - <<'EOF'
+          import os, re, json, time, random, shutil, asyncio, subprocess, urllib.parse, urllib.request
+          from collections import deque
+          import requests
+          from bs4 import BeautifulSoup
+          import libtorrent as lt
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from FastTelethonhelper import fast_download
+
+          API_ID = int(os.environ["TG_API_ID"])
+          API_HASH = os.environ["TG_API_HASH"]
+          BOT_TOKEN = os.environ["BOT_TOKEN"]
+          SESSION = os.environ.get("TG_SESSION", "").strip()
+          JOB_ID = os.environ["JOB_ID"].strip()
+          SRC_CHAT_ID = int(os.environ["SRC_CHAT_ID"])
+          MOVIE_MSG_ID = int(os.environ.get("MOVIE_MSG_ID") or 0)
+          MAGNET_LINK = os.environ.get("MAGNET_LINK", "").strip()
+          DIRECT_URL = os.environ.get("DIRECT_URL", "").strip()
+          TIGRIS_ACCESS_KEY = os.environ["TIGRIS_ACCESS_KEY"].strip()
+          TIGRIS_SECRET_KEY = os.environ["TIGRIS_SECRET_KEY"].strip()
+          TIGRIS_BUCKET = os.environ["TIGRIS_BUCKET"].strip()
+          BOT_BASE_URL = os.environ["BOT_BASE_URL"].strip().rstrip("/")
+          TIGRIS_ENDPOINT = "https://t3.storage.dev"
+          BUCKET_SELECT_TIMEOUT = 60
+
+          VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".webm")
+          BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+          FALLBACK_TRACKERS = [
+              "udp://tracker.opentrackr.org:1337/announce",
+              "udp://open.stealth.si:80/announce",
+              "udp://tracker.torrent.eu.org:451/announce",
+              "udp://open.demonii.com:1337/announce",
+              "udp://exodus.desync.com:6969/announce",
+              "udp://tracker.dler.org:6969/announce",
+              "udp://tracker.bittor.pw:1337/announce",
+              "udp://tracker.openbittorrent.com:6969/announce",
+              "https://tracker.tamersunion.org:443/announce",
+          ]
+
+          def log(msg):
+              print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+          def bucket_label():
+              return "Manual Select (60s Timeout → Auto)" if TIGRIS_BUCKET in ("AUTO", "SELECT") else TIGRIS_BUCKET
+
+          def fmt_dur(sec):
+              sec = max(0, int(sec))
+              h, rem = divmod(sec, 3600)
+              m, s = divmod(rem, 60)
+              return f"{h}h {m:02d}m" if h else f"{m}m {s:02d}s"
+
+          def fmt_bytes(b):
+              b = float(b or 0)
+              if b >= 1024 ** 3:
+                  return f"{b / (1024 ** 3):.2f} GB"
+              if b >= 1024 ** 2:
+                  return f"{b / (1024 ** 2):.1f} MB"
+              if b >= 1024:
+                  return f"{b / 1024:.0f} KB"
+              return f"{int(b)} B"
+
+          def clean_unit(val):
+              return (
+                  val.replace("GiB", " GB")
+                     .replace("MiB", " MB")
+                     .replace("KiB", " KB")
+                     .replace("GB", " GB")
+                     .replace("MB", " MB")
+                     .replace("KB", " KB")
+                     .replace("  ", " ")
+                     .strip()
+              )
+
+          def fmt_eta_str(raw_eta):
+              if not raw_eta:
+                  return "Calculating..."
+              spaced = re.sub(r'([dhms])(?=\d)', r'\1 ', raw_eta)
+              return f"Inka ~{spaced} lo ayipothundi"
+
+          def fmt_eta_sec(sec):
+              if sec <= 0 or sec > 86400 * 7:
+                  return "Calculating..."
+              sec = int(sec)
+              h, rem = divmod(sec, 3600)
+              m, s = divmod(rem, 60)
+              if h:
+                  t = f"{h}h {m}m"
+              elif m:
+                  t = f"{m}m {s}s"
+              else:
+                  t = f"{s}s"
+              return f"Inka ~{t} lo ayipothundi"
+
+          def make_bar(pct, length=12):
+              pct = max(0.0, min(100.0, float(pct)))
+              filled = int(round((pct / 100.0) * length))
+              return "▰" * filled + "▱" * (length - filled)
+
+          def fetch_best_trackers(limit=40):
+              url = "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt"
+              trackers = []
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent": BROWSER_UA})
+                  with urllib.request.urlopen(req, timeout=8) as resp:
+                      lines = resp.read().decode("utf-8", errors="ignore").splitlines()
+                      trackers = [
+                          ln.strip() for ln in lines
+                          if ln.strip() and ln.strip().startswith(("udp://", "http://", "https://"))
+                      ]
+              except Exception:
+                  pass
+              if not trackers:
+                  trackers = FALLBACK_TRACKERS
+              seen = set()
+              unique = []
+              for t in trackers:
+                  if t not in seen:
+                      seen.add(t)
+                      unique.append(t)
+                  if len(unique) >= limit:
+                      break
+              return unique
+
+          def clean_title(text):
+              text = re.sub(r'@\w+', '', text)
+              text = re.sub(r'(https?://\S+|t\.me/\S+|www\.\S+)', '', text, flags=re.I)
+              text = re.sub(r'^[\W_]*(?:file\s*name|fɪʟᴇɴᴀᴍᴇ)\s*[:\-–—]?\s*', '', text, flags=re.I)
+              text = re.sub(r'\b(join\s+in\s+telegram|join\s+with\s+us|telegram|team\s+movies)\b', '', text, flags=re.I)
+              text = re.sub(r'\.(mkv|mp4|avi|mov|m4v|webm|ts)$', '', text, flags=re.I)
+              text = re.sub(r'^[\s\-–—:|._]+|[\s\-–—:|._]+$', '', text)
+              text = re.sub(r'\s{2,}', ' ', text).strip()
+              return text or "Movie"
+
+          def title_from_magnet(magnet):
+              try:
+                  qs = urllib.parse.parse_qs(urllib.parse.urlparse(magnet).query)
+                  dn = qs.get("dn", [""])[0]
+                  if dn:
+                      return clean_title(urllib.parse.unquote_plus(dn))
+              except Exception:
+                  pass
+              return "Magnet Movie"
+
+          def title_from_url(url):
+              try:
+                  path = urllib.parse.urlparse(url).path
+                  base = os.path.splitext(os.path.basename(urllib.parse.unquote(path)))[0]
+                  if base and len(base) > 3 and base.lower() not in ("download", "file", "video", "stream", "index", "view"):
+                      return clean_title(base)
+              except Exception:
+                  pass
+              return "Cloud Link Movie"
+
+          raw_input_title = os.environ.get("MOVIE_TITLE", "").strip()
+          if raw_input_title and raw_input_title not in ("Cloud Link Movie", "Direct Link Movie"):
+              CLEAN_TITLE = clean_title(raw_input_title)
+          elif DIRECT_URL:
+              CLEAN_TITLE = title_from_url(DIRECT_URL)
+          elif MAGNET_LINK:
+              CLEAN_TITLE = title_from_magnet(MAGNET_LINK)
+          else:
+              CLEAN_TITLE = "Movie"
+
+          # --- Universal Smart Cloud / Mirror Link Resolver ---
+          def resolve_smart_url(start_url):
+              sess = requests.Session()
+              sess.headers.update({
+                  "User-Agent": BROWSER_UA,
+                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                  "Accept-Language": "en-US,en;q=0.9",
+              })
+              extra_headers = {}
+
+              m_pd = re.search(r'pixeldrain\.(?:com|dev)/u/([A-Za-z0-9]+)', start_url, re.I)
+              if m_pd:
+                  return f"https://pixeldrain.com/api/file/{m_pd.group(1)}?download", extra_headers, False
+
+              m_gd = re.search(r'drive\.google\.com/(?:file/d/|open\?id=|uc\?id=)([A-Za-z0-9_-]+)', start_url, re.I)
+              if m_gd:
+                  return f"https://drive.usercontent.google.com/download?id={m_gd.group(1)}&export=download&confirm=t", extra_headers, False
+
+              if "dropbox.com/" in start_url.lower():
+                  parsed = urllib.parse.urlparse(start_url)
+                  qs = urllib.parse.parse_qs(parsed.query)
+                  qs["dl"] = ["1"]
+                  new_q = urllib.parse.urlencode(qs, doseq=True)
+                  return urllib.parse.urlunparse(parsed._replace(query=new_q)), extra_headers, False
+
+              m_gf = re.search(r'gofile\.io/d/([A-Za-z0-9]+)', start_url, re.I)
+              if m_gf:
+                  try:
+                      acc_r = sess.post("https://api.gofile.io/accounts", timeout=15).json()
+                      token = (acc_r.get("data") or {}).get("token", "")
+                      if token:
+                          c_r = sess.get(
+                              f"https://api.gofile.io/contents/{m_gf.group(1)}?wt=4fd6sg89d7s6",
+                              headers={"Authorization": f"Bearer {token}"},
+                              timeout=15,
+                          ).json()
+                          children = ((c_r.get("data") or {}).get("children") or {}).values()
+                          vids = [c for c in children if c.get("link")]
+                          if vids:
+                              best = max(vids, key=lambda x: x.get("size", 0))
+                              extra_headers["Cookie"] = f"accountToken={token}"
+                              return best["link"], extra_headers, False
+                  except Exception as e:
+                      log(f"Gofile API resolve warning: {e}")
+
+              if ".m3u8" in start_url.lower():
+                  return start_url, extra_headers, True
+
+              cur_url = start_url
+              visited = set()
+
+              def score_candidate(url_cand, label_text):
+                  u = url_cand.lower()
+                  t = (label_text or "").lower()
+                  bad_tokens = (
+                      "javascript:", "mailto:", "t.me/", "telegram.me/", "/login", "/register",
+                      "/signup", "contact", "privacy", "terms", "dmca", "report", "twitter.com",
+                      "facebook.com", "instagram.com", "whatsapp.com", "doubleclick", "googlesyndication"
+                  )
+                  if any(b in u for b in bad_tokens):
+                      return -100
+                  if re.search(r'\.(css|js|png|jpe?g|gif|webp|svg|ico|woff2?|ttf)(\?|$)', u):
+                      return -100
+
+                  score = 0
+                  if re.search(r'\.(mkv|mp4|avi|mov|m4v|webm)(\?|$)', u):
+                      score += 120
+                  if ".m3u8" in u:
+                      score += 95
+                  if any(k in u for k in ("r2.dev", "r2.cloudflarestorage.com", "workers.dev", "googleusercontent.com", "pixeldrain.com/api/file", "pub-", "fsl", "cdn")):
+                      score += 95
+                  if any(k in t or k in u for k in ("turbo", "r2", "instant download", "10 gbps", "10gbps", "fast download", "direct download", "download now", "download file")):
+                      score += 80
+                  if any(k in t or k in u for k in ("pixeldrain", "vikingfile", "gofile", "hubcloud", "gdflix", "filepress", "gdbazar", "buzzheavier")):
+                      score += 55
+                  if "watch online" in t or "stream" in t:
+                      score += 20
+                  return score
+
+              for hop in range(4):
+                  if cur_url in visited:
+                      break
+                  visited.add(cur_url)
+                  try:
+                      resp = sess.get(cur_url, stream=True, allow_redirects=True, timeout=20)
+                  except Exception as e:
+                      log(f"Resolve hop {hop+1} request warning: {e}")
+                      break
+
+                  final_u = resp.url
+                  ct = (resp.headers.get("Content-Type") or "").lower()
+                  cd = (resp.headers.get("Content-Disposition") or "").lower()
+                  cl = int(resp.headers.get("Content-Length") or 0)
+
+                  if ".m3u8" in final_u.lower() or "mpegurl" in ct:
+                      resp.close()
+                      return final_u, extra_headers, True
+
+                  if ("text/html" not in ct and ct != "") or ("attachment" in cd) or (cl > 25 * 1024 * 1024):
+                      resp.close()
+                      if sess.cookies:
+                          extra_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in sess.cookies.get_dict().items())
+                      if cur_url != final_u:
+                          extra_headers["Referer"] = cur_url
+                      return final_u, extra_headers, False
+
+                  html = resp.raw.read(1024 * 1024, decode_content=True).decode("utf-8", errors="ignore")
+                  resp.close()
+
+                  if resp.status_code in (403, 503) and ("cf-mitigated" in resp.headers or "just a moment" in html.lower() or "turnstile" in html.lower()):
+                      raise RuntimeError(
+                          "Cloudflare/Captcha protection undi — browser lo 'Turbo Download (R2)' / 'Instant Download' click chesi direct download link copy chesi pampu!"
+                      )
+
+                  soup = BeautifulSoup(html, "html.parser")
+                  mf_btn = soup.find("a", id="downloadButton")
+                  if mf_btn and mf_btn.get("href"):
+                      extra_headers["Referer"] = final_u
+                      cur_url = urllib.parse.urljoin(final_u, mf_btn["href"])
+                      continue
+
+                  meta_ref = soup.find("meta", attrs={"http-equiv": re.compile("refresh", re.I)})
+                  if meta_ref and meta_ref.get("content"):
+                      m_ref = re.search(r'url\s*=\s*["\']?([^"\'\s;>]+)', meta_ref["content"], re.I)
+                      if m_ref:
+                          extra_headers["Referer"] = final_u
+                          cur_url = urllib.parse.urljoin(final_u, m_ref.group(1))
+                          continue
+
+                  candidates = []
+                  for tag in soup.find_all("a", href=True):
+                      href = urllib.parse.urljoin(final_u, tag["href"].strip())
+                      if href.startswith(("http://", "https://")) and href not in visited:
+                          label = tag.get_text(" ", strip=True)
+                          sc = score_candidate(href, label)
+                          if sc > 0:
+                              candidates.append((sc, href, label))
+
+                  for tag in soup.find_all(["button", "a", "div"]):
+                      label = tag.get_text(" ", strip=True)
+                      for attr in ("data-href", "data-url", "data-link", "onclick"):
+                          val = tag.get(attr)
+                          if not val:
+                              continue
+                          m_u = re.search(r'(https?://[^\s"\'\)\]>]+)', str(val))
+                          if m_u:
+                              u_attr = m_u.group(1).strip()
+                              if u_attr not in visited:
+                                  sc = score_candidate(u_attr, label)
+                                  if sc > 0:
+                                      candidates.append((sc, u_attr, label))
+
+                  for tag in soup.find_all(["source", "video"], src=True):
+                      src = urllib.parse.urljoin(final_u, tag["src"].strip())
+                      if src.startswith(("http://", "https://")) and src not in visited:
+                          sc = score_candidate(src, "video source")
+                          if sc > 0:
+                              candidates.append((sc, src, "video source"))
+
+                  for m_js in re.finditer(r'(?:window\.location(?:\.href)?|location\.replace|var\s+url|const\s+url|href)\s*[=(]\s*["\'](https?://[^"\']+)["\']', html, re.I):
+                      u_js = m_js.group(1).strip()
+                      if u_js not in visited:
+                          sc = score_candidate(u_js, "js redirect") + 15
+                          if sc > 0:
+                              candidates.append((sc, u_js, "js redirect"))
+
+                  for m_raw in re.finditer(r'https?://[^\s"\'<>\\]+(?:\.(?:mkv|mp4|m3u8)|r2\.dev|r2\.cloudflarestorage\.com|workers\.dev|googleusercontent\.com)[^\s"\'<>\\]*', html, re.I):
+                      u_raw = m_raw.group(0).strip()
+                      if u_raw not in visited:
+                          candidates.append((130, u_raw, "direct media url"))
+
+                  if not candidates:
+                      break
+
+                  candidates.sort(key=lambda x: x[0], reverse=True)
+                  best_sc, best_u, best_lbl = candidates[0]
+                  log(f"Resolver hop {hop+1}: picked '{best_lbl[:35]}' (score {best_sc})")
+                  extra_headers["Referer"] = final_u
+                  if sess.cookies:
+                      extra_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in sess.cookies.get_dict().items())
+
+                  m_pd2 = re.search(r'pixeldrain\.(?:com|dev)/u/([A-Za-z0-9]+)', best_u, re.I)
+                  if m_pd2:
+                      return f"https://pixeldrain.com/api/file/{m_pd2.group(1)}?download", extra_headers, False
+
+                  cur_url = best_u
+
+              return cur_url, extra_headers, (".m3u8" in cur_url.lower())
+
+          def format_aria2_http_card(stats):
+              size_m = re.search(r'([\d.]+(?:[KMG]?i?B))/([\d.]+(?:[KMG]?i?B))\((\d+)%\)', stats)
+              dl_m = re.search(r'DL:([\d.]+(?:[KMG]?i?B))', stats)
+              cn_m = re.search(r'CN:(\d+)', stats)
+              eta_m = re.search(r'ETA:([^\s\]]+)', stats)
+
+              speed_str = f"{clean_unit(dl_m.group(1))}/s" if dl_m else "0 KB/s"
+              conns = cn_m.group(1) if cn_m else "16"
+
+              if size_m:
+                  done_str = clean_unit(size_m.group(1))
+                  total_str = clean_unit(size_m.group(2))
+                  pct = int(size_m.group(3))
+                  bar = make_bar(pct)
+                  eta_text = fmt_eta_str(eta_m.group(1)) if eta_m else "Calculating..."
+                  return (
+                      f"⚡ **16x Turbo Cloud Downloading for Tigris...**\n"
+                      f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
+                      f"`{bar}` **{pct}%**\n"
+                      f"📦 **Size:** `{done_str} / {total_str}`\n"
+                      f"⚡ **Speed:** `{speed_str}` ({conns}x streams)\n"
+                      f"⏱ **Left:** `{eta_text}`"
+                  )
+              return (
+                  f"⚡ **Connecting 16x Cloud Streams...**\n"
+                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
+                  f"`{make_bar(0)}` **0%**\n"
+                  f"⚡ **Speed:** `{speed_str}`"
+              )
+
+          def is_html_junk_file(path):
+              try:
+                  if os.path.getsize(path) > 5 * 1024 * 1024:
+                      return False
+                  with open(path, "rb") as f:
+                      head = f.read(512).lstrip().lower()
+                  return head.startswith((b"<!doctype", b"<html", b"<?xml")) or b"<html" in head
+              except Exception:
+                  return False
+
+          async def safe_edit(msg, text):
+              try:
+                  await msg.edit(text)
+              except Exception:
+                  pass
+
+          async def download_with_ytdlp(url, headers, dl_dir, status_msg):
+              await safe_edit(
+                  status_msg,
+                  f"⚡ **Stream / Mirror Fallback Downloader (yt-dlp)...**\n"
+                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n⏳ Fetching video stream..."
+              )
+              cmd = [
+                  "yt-dlp", "--no-playlist", "--no-part",
+                  "-N", "16",
+                  "--user-agent", BROWSER_UA,
+                  "-o", os.path.join(dl_dir, "%(title).120s.%(ext)s"),
+              ]
+              if headers.get("Referer"):
+                  cmd += ["--referer", headers["Referer"]]
+              for k, v in headers.items():
+                  if k.lower() != "referer":
+                      cmd += ["--add-header", f"{k}:{v}"]
+              cmd.append(url)
+
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+              )
+              last_edit = 0.0
+              tail = []
+              while True:
+                  line_b = await proc.stdout.readline()
+                  if not line_b:
+                      break
+                  ln = line_b.decode("utf-8", errors="ignore").strip()
+                  if ln:
+                      tail.append(ln)
+                      if len(tail) > 8:
+                          tail.pop(0)
+                  m = re.search(r'(\d+(?:\.\d+)?)%.*?at\s+([^\s]+).*?ETA\s+([^\s]+)', ln)
+                  if m:
+                      now = time.time()
+                      if now - last_edit >= 5:
+                          last_edit = now
+                          pct = float(m.group(1))
+                          await safe_edit(
+                              status_msg,
+                              f"⚡ **Downloading Stream (yt-dlp)...**\n"
+                              f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
+                              f"`{make_bar(pct)}` **{pct:.1f}%**\n"
+                              f"⚡ **Speed:** `{m.group(2)}` • ⏱ **ETA:** `{m.group(3)}`"
+                          )
+              await proc.wait()
+              if proc.returncode != 0:
+                  raise RuntimeError(f"yt-dlp failed: {(tail[-1] if tail else proc.returncode)}")
+
+              files = [
+                  os.path.join(dl_dir, fn)
+                  for fn in os.listdir(dl_dir)
+                  if os.path.isfile(os.path.join(dl_dir, fn)) and not fn.endswith((".part", ".ytdl"))
+              ]
+              if not files:
+                  raise RuntimeError("Link nunchi video file save avvaledu.")
+              return max(files, key=os.path.getsize)
+
+          async def download_direct_url(url, status_msg):
+              global CLEAN_TITLE
+              dl_dir = os.path.abspath("direct_dl")
+              shutil.rmtree(dl_dir, ignore_errors=True)
+              os.makedirs(dl_dir, exist_ok=True)
+
+              await safe_edit(
+                  status_msg,
+                  f"🔎 **Resolving Cloud / Mirror Link...**\n"
+                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n⏳ Extracting fastest R2 / Instant server..."
+              )
+
+              resolved_url, headers, is_hls = await asyncio.to_thread(resolve_smart_url, url)
+              log(f"Resolved URL (hls={is_hls}): {resolved_url[:100]}")
+
+              if is_hls:
+                  best_file = await download_with_ytdlp(resolved_url, headers, dl_dir, status_msg)
+                  file_base = os.path.splitext(os.path.basename(best_file))[0]
+                  if file_base and len(file_base) > 3:
+                      CLEAN_TITLE = clean_title(file_base)
+                  return best_file
+
+              await safe_edit(
+                  status_msg,
+                  f"⚡ **Starting 16x Turbo Cloud Download...**\n"
+                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
+                  f"`{make_bar(0)}` **0%**\n"
+                  f"⏳ Opening 16 parallel streams..."
+              )
+
+              cmd = [
+                  "aria2c",
+                  f"--dir={dl_dir}",
+                  "--max-connection-per-server=16",
+                  "--split=16",
+                  "--min-split-size=1M",
+                  "--disk-cache=128M",
+                  "--file-allocation=none",
+                  "--continue=true",
+                  "--max-tries=5",
+                  "--retry-wait=3",
+                  "--connect-timeout=15",
+                  "--timeout=30",
+                  "--check-certificate=false",
+                  "--content-disposition-default-utf8=true",
+                  f"--user-agent={BROWSER_UA}",
+                  "--summary-interval=4",
+                  "--console-log-level=notice",
+              ]
+              for k, v in headers.items():
+                  cmd.append(f"--header={k}: {v}")
+              cmd.append(resolved_url)
+
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd,
+                  stdout=asyncio.subprocess.PIPE,
+                  stderr=asyncio.subprocess.STDOUT,
+              )
+
+              last_edit = 0.0
+              progress_re = re.compile(r'\[#\w+\s+([^\]]+)\]')
+              tail_logs = []
+
+              while True:
+                  line_bytes = await proc.stdout.readline()
+                  if not line_bytes:
+                      break
+                  line = line_bytes.decode("utf-8", errors="ignore").strip()
+                  if line:
+                      tail_logs.append(line)
+                      if len(tail_logs) > 8:
+                          tail_logs.pop(0)
+                  m = progress_re.search(line)
+                  if m:
+                      now = time.time()
+                      if now - last_edit >= 5:
+                          last_edit = now
+                          await safe_edit(status_msg, format_aria2_http_card(m.group(1)))
+
+              await proc.wait()
+
+              files = [
+                  os.path.join(dl_dir, fn)
+                  for fn in os.listdir(dl_dir)
+                  if os.path.isfile(os.path.join(dl_dir, fn)) and not fn.endswith(".aria2")
+              ]
+              best_file = max(files, key=os.path.getsize) if files else None
+
+              if proc.returncode != 0 or not best_file or is_html_junk_file(best_file):
+                  shutil.rmtree(dl_dir, ignore_errors=True)
+                  os.makedirs(dl_dir, exist_ok=True)
+                  try:
+                      best_file = await download_with_ytdlp(url, headers, dl_dir, status_msg)
+                  except Exception:
+                      err_hint = tail_logs[-1] if tail_logs else f"exit {proc.returncode}"
+                      raise RuntimeError(
+                          f"Ee link direct video kadu / Captcha block undi ({err_hint[:120]}). "
+                          "Browser lo 'Turbo Download (R2)' leda 'Instant Download' click chesi vache actual download link copy chesi pampu!"
+                      )
+
+              file_base = os.path.splitext(os.path.basename(best_file))[0]
+              if file_base and len(file_base) > 3 and file_base.lower() not in ("download", "file", "video", "stream", "index", "view"):
+                  CLEAN_TITLE = clean_title(file_base)
+              return best_file
+
+          LANG_MAP = {
+              "tel": ("tel", "Telugu"), "te": ("tel", "Telugu"), "telugu": ("tel", "Telugu"),
+              "tam": ("tam", "Tamil"), "ta": ("tam", "Tamil"), "tamil": ("tam", "Tamil"),
+              "hin": ("hin", "Hindi"), "hi": ("hin", "Hindi"), "hindi": ("hin", "Hindi"),
+              "mal": ("mal", "Malayalam"), "ml": ("mal", "Malayalam"), "malayalam": ("mal", "Malayalam"),
+              "kan": ("kan", "Kannada"), "kn": ("kan", "Kannada"), "kannada": ("kan", "Kannada"),
+              "eng": ("eng", "English"), "en": ("eng", "English"), "english": ("eng", "English"),
+              "jpn": ("jpn", "Japanese"), "ja": ("jpn", "Japanese"), "japanese": ("jpn", "Japanese"),
+              "kor": ("kor", "Korean"), "ko": ("kor", "Korean"), "korean": ("kor", "Korean"),
+          }
+
+          LANG_TOKEN_RE = r'(?:Telugu|Tel|Tamil|Tam|Hindi|Hin|Malayalam|Mal|Kannada|Kan|English|Eng|Japanese|Jpn|Korean|Kor)'
+          LANG_REGEX = re.compile(rf'\b({LANG_TOKEN_RE})\b', re.I)
+
+          KNOWN_LANG_WORDS = {
+              "telugu", "tel", "tamil", "tam", "hindi", "hin",
+              "malayalam", "mal", "kannada", "kan", "english", "eng",
+              "japanese", "jpn", "korean", "kor", "dual", "multi", "audio", "org", "orig"
+          }
+
+          def detect_lang_from_text(text):
+              raw = str(text or "")
+              if not raw.strip():
+                  return ("und", "Unknown")
+
+              m_explicit = re.search(r'language\s*[:=-]\s*([a-zA-Z]+)', raw, flags=re.I)
+              if m_explicit:
+                  key = m_explicit.group(1).lower()
+                  if key in LANG_MAP:
+                      return LANG_MAP[key]
+
+              m_end = re.search(r'\[([^\[\]+&/,]+)\]\s*$', raw)
+              if m_end:
+                  m_sub = LANG_REGEX.search(m_end.group(1))
+                  if m_sub:
+                      return LANG_MAP.get(m_sub.group(1).lower(), ("und", "Unknown"))
+
+              stripped = re.sub(r'\[[^\[\]]*[+&/,][^\[\]]*\]', ' ', raw)
+              stripped = re.sub(r'\([^()]*[+&/,][^()]*\)', ' ', stripped)
+              stripped = re.sub(r'[._-]+', ' ', stripped)
+
+              m = LANG_REGEX.search(stripped)
+              if m:
+                  return LANG_MAP.get(m.group(1).lower(), ("und", "Unknown"))
+              return ("und", "Unknown")
+
+          def build_updated_filename(base_title, final_audio_meta, ext=".mkv"):
+              langs = []
+              for _, lang_name, _ in final_audio_meta:
+                  ln = (lang_name or "").strip()
+                  if ln and not ln.lower().startswith(("track ", "extra audio", "unknown", "und")):
+                      if ln not in langs:
+                          langs.append(ln)
+
+              stem = re.sub(r'\.(mkv|mp4|avi|mov|m4v|webm|ts)$', '', base_title.strip(), flags=re.I)
+              if not langs:
+                  safe = re.sub(r'[\\/*?:"<>|]', "", stem).strip()
+                  return f"{safe or 'Movie'}{ext}"
+
+              lang_tag = "[" + " + ".join(langs) + "]"
+
+              def is_lang_bracket(inner):
+                  if re.search(r'\b(2160p|1080p|720p|480p|4k|hdr|web|bluray|hevc|x264|x265|10bit)\b', inner, flags=re.I):
+                      return False
+                  tokens = [t.lower() for t in re.findall(r'[A-Za-z]+', inner)]
+                  if not tokens:
+                      return False
+                  has_real_lang = any(re.fullmatch(LANG_TOKEN_RE, t, flags=re.I) for t in tokens)
+                  if not has_real_lang:
+                      return False
+                  return all(t in KNOWN_LANG_WORDS for t in tokens)
+
+              replaced = False
+              def repl_bracket(m):
+                  nonlocal replaced
+                  if not replaced and is_lang_bracket(m.group(1)):
+                      replaced = True
+                      return lang_tag
+                  return m.group(0)
+
+              updated = re.sub(r'[\[\(]([^\[\]\(\)]+)[\]\)]', repl_bracket, stem)
+
+              if not replaced:
+                  chain_re = re.compile(
+                      rf'(?<!\w){LANG_TOKEN_RE}(?:\s*[+&/,_-]\s*|\s+){LANG_TOKEN_RE}(?:(?:\s*[+&/,_-]\s*|\s+){LANG_TOKEN_RE})*(?!\w)',
+                      flags=re.I
+                  )
+                  m_chain = chain_re.search(updated)
+                  if m_chain:
+                      before = updated[:m_chain.start()]
+                      inside_bracket = (before.count("[") > before.count("]")) or (before.count("(") > before.count(")"))
+                      rep = " + ".join(langs) if inside_bracket else lang_tag
+                      updated = updated[:m_chain.start()] + rep + updated[m_chain.end():]
+                      replaced = True
+
+              if not replaced:
+                  trail_re = re.compile(rf'(?<=[\s._\-|]){LANG_TOKEN_RE}\s*$', flags=re.I)
+                  if trail_re.search(updated):
+                      updated = trail_re.sub(lang_tag, updated, count=1)
+                      replaced = True
+
+              if not replaced:
+                  updated = f"{updated} {lang_tag}"
+
+              updated = re.sub(r'\s{2,}', ' ', updated).strip()
+              safe = re.sub(r'[\\/*?:"<>|]', "", updated).strip()
+              return f"{safe or 'Movie'}{ext}"
+
+          def probe_file(path):
+              return json.loads(subprocess.check_output([
+                  "ffprobe", "-v", "quiet", "-print_format", "json",
+                  "-show_format", "-show_streams", path
+              ]))
+
+          def get_duration_sec(probe_data):
+              try:
+                  d = float((probe_data.get("format") or {}).get("duration") or 0)
+                  if d > 0:
+                      return d
+              except Exception:
+                  pass
+              for s in probe_data.get("streams", []):
+                  try:
+                      d = float(s.get("duration") or 0)
+                      if d > 0:
+                          return d
+                  except Exception:
+                      pass
+              return 0.0
+
+          def format_audio_desc(st):
+              codec = (st.get("codec_name") or "AUDIO").upper()
+              ch = st.get("channels")
+              ch_str = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("2.0" if ch == 2 else (f"{ch}ch" if ch else "")))
+              parts = [p for p in [codec, ch_str] if p]
+              return " ".join(parts)
+
+          def post_json(url, payload):
+              data = json.dumps(payload).encode("utf-8")
+              req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def get_json(url):
+              with urllib.request.urlopen(url, timeout=15) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def tigris_rclone_env():
+              env = os.environ.copy()
+              env["RCLONE_CONFIG_TIGRIS_TYPE"] = "s3"
+              env["RCLONE_CONFIG_TIGRIS_PROVIDER"] = "Other"
+              env["RCLONE_CONFIG_TIGRIS_ENV_AUTH"] = "false"
+              env["RCLONE_CONFIG_TIGRIS_ACCESS_KEY_ID"] = TIGRIS_ACCESS_KEY
+              env["RCLONE_CONFIG_TIGRIS_SECRET_ACCESS_KEY"] = TIGRIS_SECRET_KEY
+              env["RCLONE_CONFIG_TIGRIS_ENDPOINT"] = TIGRIS_ENDPOINT
+              env["RCLONE_CONFIG_TIGRIS_REGION"] = "auto"
+              return env
+
+          async def download_magnet_libtorrent(magnet, status_msg):
+              global CLEAN_TITLE
+              dl_dir = os.path.abspath("magnet_dl")
+              shutil.rmtree(dl_dir, ignore_errors=True)
+              os.makedirs(dl_dir, exist_ok=True)
+
+              extra_trackers = fetch_best_trackers(limit=40)
+              rand_port = random.randint(49152, 65000)
+
+              ses = lt.session()
+              base_settings = ses.get_settings()
+              desired = {
+                  "listen_interfaces": f"0.0.0.0:{rand_port}",
+                  "enable_dht": True,
+                  "enable_lsd": True,
+                  "enable_upnp": True,
+                  "enable_natpmp": True,
+                  "enable_incoming_utp": True,
+                  "enable_outgoing_utp": True,
+                  "enable_incoming_tcp": True,
+                  "enable_outgoing_tcp": True,
+                  "allow_multiple_connections_per_ip": True,
+                  "mixed_mode_algorithm": 0,
+                  "connections_limit": 500,
+                  "active_downloads": 10,
+                  "active_seeds": 0,
+                  "active_limit": 20,
+                  "connection_speed": 100,
+                  "announce_to_all_trackers": True,
+                  "announce_to_all_tiers": True,
+                  "user_agent": "qBittorrent/4.6.5",
+                  "peer_fingerprint": "-qB4650-",
+                  "dht_bootstrap_nodes": (
+                      "router.bittorrent.com:6881,"
+                      "router.utorrent.com:6881,"
+                      "dht.transmissionbt.com:6881,"
+                      "dht.aelitis.com:6881"
+                  ),
+                  "download_rate_limit": 0,
+                  "upload_rate_limit": 5 * 1024 * 1024,
+                  "aio_threads": 8,
+                  "max_out_request_queue": 1500,
+                  "max_allowed_in_request_queue": 2000,
+                  "whole_pieces_threshold": 20,
+                  "request_timeout": 10,
+                  "peer_connect_timeout": 7,
+                  "strict_end_game_mode": True,
+                  "stop_tracker_timeout": 1,
+              }
+              ses.apply_settings({k: v for k, v in desired.items() if k in base_settings})
+
+              params = lt.parse_magnet_uri(magnet)
+              params.save_path = dl_dir
+              params.storage_mode = lt.storage_mode_t.storage_mode_sparse
+
+              merged = list(params.trackers)
+              seen = set(merged)
+              for tr in extra_trackers:
+                  if tr not in seen:
+                      merged.append(tr)
+                      seen.add(tr)
+              params.trackers = merged
+
+              handle = ses.add_torrent(params)
+              handle.force_reannounce()
+              handle.force_dht_announce()
+
+              await safe_edit(
+                  status_msg,
+                  f"🚀 **Magnet Download Starting (qBit Engine)...**\n"
+                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
+                  f"`{make_bar(0)}` **0%**\n"
+                  f"⏳ Connecting via uTP + DHT + {len(merged)} Trackers..."
+              )
+
+              last_edit = 0.0
+              last_announce = time.time()
+              last_active = time.time()
+              prioritized = False
+
+              try:
+                  while True:
+                      s = handle.status()
+
+                      if s.has_metadata and not prioritized:
+                          prioritized = True
+                          ti = handle.torrent_file()
+                          if ti:
+                              if ti.name():
+                                  CLEAN_TITLE = clean_title(os.path.splitext(ti.name())[0])
+                              files = ti.files()
+                              num_files = files.num_files()
+                              if num_files > 1:
+                                  vid_indices = [
+                                      i for i in range(num_files)
+                                      if files.file_path(i).lower().endswith(VIDEO_EXTS)
+                                  ]
+                                  if vid_indices:
+                                      best_idx = max(vid_indices, key=lambda i: files.file_size(i))
+                                      prios = [0] * num_files
+                                      prios[best_idx] = 7
+                                      handle.prioritize_files(prios)
+
+                      if s.has_metadata and (s.is_finished or s.is_seeding):
+                          break
+
+                      dl_rate = s.download_rate
+                      ul_rate = s.upload_rate
+                      if dl_rate > 0:
+                          last_active = time.time()
+
+                      now = time.time()
+                      if now - last_announce >= 60:
+                          last_announce = now
+                          handle.force_reannounce()
+                          handle.force_dht_announce()
+
+                      if now - last_active > 480:
+                          raise RuntimeError("8 mins ga 0 B/s undi — ee magnet lo active seeders leru.")
+
+                      if now - last_edit >= 5:
+                          last_edit = now
+                          if not s.has_metadata:
+                              await safe_edit(
+                                  status_msg,
+                                  f"🚀 **Fetching Magnet Metadata (uTP + DHT)...**\n"
+                                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
+                                  f"`{make_bar(0)}` **0%**\n"
+                                  f"👥 **Peers:** `{s.num_peers}` • **Seeders:** `{s.num_seeds}`\n"
+                                  f"⏳ Searching swarm..."
+                              )
+                          else:
+                              total = s.total_wanted or 1
+                              done = s.total_wanted_done
+                              pct = min(100.0, (done / total) * 100.0)
+                              rem_sec = (total - done) / dl_rate if dl_rate > 0 else 0
+                              eta_text = fmt_eta_sec(rem_sec)
+                              await safe_edit(
+                                  status_msg,
+                                  f"🚀 **Downloading Magnet for Tigris...**\n"
+                                  f"🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`\n\n"
+                                  f"`{make_bar(pct)}` **{pct:.1f}%**\n"
+                                  f"📦 **Size:** `{fmt_bytes(done)} / {fmt_bytes(total)}`\n"
+                                  f"⚡ **Speed:** `{fmt_bytes(dl_rate)}/s` (↑ `{fmt_bytes(ul_rate)}/s`)\n"
+                                  f"👥 **Peers:** `{s.num_peers}` • **Seeders:** `{s.num_seeds}`\n"
+                                  f"⏱ **Left:** `{eta_text}`"
+                              )
+
+                      await asyncio.sleep(2)
+              finally:
+                  try:
+                      ses.remove_torrent(handle)
+                  except Exception:
+                      pass
+                  del ses
+
+              candidates = []
+              for root, _, files in os.walk(dl_dir):
+                  for fn in files:
+                      if fn.lower().endswith(VIDEO_EXTS):
+                          candidates.append(os.path.join(root, fn))
+
+              if not candidates:
+                  raise RuntimeError("Magnet lo video file (.mkv/.mp4) emi dorakaledu.")
+
+              best_file = max(candidates, key=os.path.getsize)
+              file_base = os.path.splitext(os.path.basename(best_file))[0]
+              if file_base:
+                  CLEAN_TITLE = clean_title(file_base)
+              return best_file
+
+          async def run_ffmpeg_with_progress(cmd, total_dur_sec, title_label, movie_label, status_msg, stall_timeout=240):
+              log(f"Starting FFmpeg: {title_label}")
+              full_cmd = [cmd[0], "-progress", "pipe:1", "-nostats"] + cmd[1:]
+              proc = await asyncio.create_subprocess_exec(
+                  *full_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+              )
+              stderr_tail = deque(maxlen=15)
+
+              async def drain_stderr():
+                  while True:
+                      line = await proc.stderr.readline()
+                      if not line:
+                          break
+                      txt = line.decode("utf-8", errors="ignore").strip()
+                      if txt:
+                          stderr_tail.append(txt)
+
+              err_task = asyncio.create_task(drain_stderr())
+              cur_sec = 0.0
+              speed_str = "..."
+              last_edit = 0.0
+
+              try:
+                  while True:
+                      try:
+                          line = await asyncio.wait_for(proc.stdout.readline(), timeout=stall_timeout)
+                      except asyncio.TimeoutError:
+                          proc.kill()
+                          await proc.wait()
+                          raise RuntimeError(f"{title_label} stuck (no progress for {stall_timeout}s)")
+
+                      if not line:
+                          break
+                      txt = line.decode("utf-8", errors="ignore").strip()
+                      if txt.startswith("out_time_us="):
+                          val = txt.split("=", 1)[1].strip()
+                          if val.isdigit():
+                              cur_sec = int(val) / 1_000_000.0
+                      elif txt.startswith("speed="):
+                          speed_str = txt.split("=", 1)[1].strip()
+                      elif txt.startswith("progress="):
+                          pct = int(min(100, (cur_sec / total_dur_sec) * 100)) if total_dur_sec > 0 else 0
+                          now = time.time()
+                          if now - last_edit >= 5 or txt == "progress=end":
+                              last_edit = now
+                              await safe_edit(
+                                  status_msg,
+                                  f"⚡ **{title_label}**\n"
+                                  f"🎬 `{movie_label}`\n\n"
+                                  f"`{make_bar(pct)}` **{pct}%**\n"
+                                  f"⏱ `{fmt_dur(cur_sec)}` / `{fmt_dur(total_dur_sec)}` • ⚡ `{speed_str}`"
+                              )
+              finally:
+                  await err_task
+
+              rc = await proc.wait()
+              if rc != 0:
+                  err_summary = " | ".join(list(stderr_tail)[-4:])
+                  raise RuntimeError(f"FFmpeg failed (code {rc}): {err_summary[:350]}")
+
+          async def upload_to_tigris_rclone(local_path, file_name, label, status_msg, stall_timeout=180):
+              total_bytes = os.path.getsize(local_path)
+              size_gb = round(total_bytes / (1024 ** 3), 2)
+              await safe_edit(
+                  status_msg,
+                  f"🚀 **Ultra-Fast Uploading {label} to Tigris...**\n"
+                  f"🎬 `{file_name}`\n🪣 Bucket: `{TIGRIS_BUCKET}`\n📦 Size: `{size_gb} GB`"
+              )
+
+              cmd = [
+                  "rclone", "copyto", local_path, f"tigris:{TIGRIS_BUCKET}/{file_name}",
+                  "--s3-chunk-size", "64M", "--s3-upload-cutoff", "64M",
+                  "--s3-upload-concurrency", "8", "--transfers", "16",
+                  "--stats", "3s", "--stats-one-line", "-v"
+              ]
+              proc = await asyncio.create_subprocess_exec(
+                  *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=tigris_rclone_env()
+              )
+              err_tail = deque(maxlen=10)
+              last_edit = 0.0
+
+              while True:
+                  try:
+                      line = await asyncio.wait_for(proc.stderr.readline(), timeout=stall_timeout)
+                  except asyncio.TimeoutError:
+                      proc.kill()
+                      await proc.wait()
+                      raise RuntimeError(f"Tigris upload stuck for {stall_timeout}s")
+
+                  if not line:
+                      break
+                  txt = line.decode("utf-8", errors="ignore").strip()
+                  if txt:
+                      err_tail.append(txt)
+                  m = re.search(r'(\d+)%.*?,\s*([\d.]+\s*\w+/s)', txt)
+                  now = time.time()
+                  if m and (now - last_edit >= 4):
+                      last_edit = now
+                      pct = int(m.group(1))
+                      speed = m.group(2)
+                      await safe_edit(
+                          status_msg,
+                          f"🚀 **Uploading {label} to Tigris...**\n"
+                          f"🎬 `{file_name}`\n🪣 Bucket: `{TIGRIS_BUCKET}`\n\n"
+                          f"`{make_bar(pct)}` **{pct}%**\n📦 Size: `{size_gb} GB` • ⚡ `{speed}`"
+                      )
+
+              rc = await proc.wait()
+              if rc != 0:
+                  raise RuntimeError(f"rclone Tigris upload failed: {' | '.join(list(err_tail)[-3:])[:300]}")
+              return size_gb
+
+          async def main():
+              global CLEAN_TITLE, TIGRIS_ACCESS_KEY, TIGRIS_SECRET_KEY, TIGRIS_BUCKET
+              t0 = time.time()
+              os.makedirs("work", exist_ok=True)
+              client = TelegramClient(
+                  StringSession(SESSION),
+                  API_ID,
+                  API_HASH,
+                  request_retries=10,
+                  connection_retries=10,
+                  retry_delay=5,
+              )
+              await client.start(bot_token=BOT_TOKEN)
+
+              if DIRECT_URL:
+                  start_label = "⚡ **Cloud / Direct Link → Tigris Started...**"
+              elif MAGNET_LINK:
+                  start_label = "🚀 **Magnet → Tigris Started...**"
+              else:
+                  start_label = "⚡ **Downloading Movie for Tigris...**"
+
+              status_msg = await client.send_message(
+                  SRC_CHAT_ID,
+                  f"{start_label}\n🎬 `{CLEAN_TITLE}`\n🪣 Bucket: `{bucket_label()}`"
+              )
+
+              try:
+                  # 1. Download Movie
+                  if DIRECT_URL:
+                      movie_file = await download_direct_url(DIRECT_URL, status_msg)
+                  elif MAGNET_LINK:
+                      movie_file = await download_magnet_libtorrent(MAGNET_LINK, status_msg)
+                  else:
+                      movie_msg = await client.get_messages(SRC_CHAT_ID, ids=MOVIE_MSG_ID)
+                      if not movie_msg or not movie_msg.media:
+                          await safe_edit(status_msg, "❌ Movie file dorakaledu.")
+                          return
+
+                      movie_file = await asyncio.wait_for(
+                          fast_download(client, movie_msg, reply=status_msg, download_folder="work/"),
+                          timeout=900
+                      )
+
+                  movie_probe = probe_file(movie_file)
+                  total_duration = get_duration_sec(movie_probe)
+                  movie_streams = movie_probe.get("streams", [])
+                  video_streams = [s for s in movie_streams if s.get("codec_type") == "video"]
+                  if not video_streams:
+                      await safe_edit(status_msg, "❌ Ee file lo video track ledu!")
+                      return
+
+                  orig_audios = [s for s in movie_streams if s.get("codec_type") == "audio"]
+                  sub_streams = [s for s in movie_streams if s.get("codec_type") == "subtitle"]
+
+                  # 2. Scan Original Audio Tracks & Send to Bot
+                  title_langs = [LANG_MAP[m.lower()] for m in LANG_REGEX.findall(CLEAN_TITLE) if m.lower() in LANG_MAP]
+                  scanned_tracks = []
+                  for i, st in enumerate(orig_audios):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      if code in LANG_MAP:
+                          iso, lang_name = LANG_MAP[code]
+                      else:
+                          iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                          if iso == "und":
+                              iso, lang_name = title_langs[i] if i < len(title_langs) else ("und", f"Track {i+1}")
+                      scanned_tracks.append({
+                          "index": i, "iso": iso, "lang": lang_name, "desc": format_audio_desc(st)
+                      })
+
+                  await safe_edit(
+                      status_msg,
+                      f"🎧 **Audio Tracks Scanned ({len(scanned_tracks)})!**\n"
+                      f"👇 Kindha vachina menu lo tracks select/remove chesi **Confirm** click chey..."
+                  )
+
+                  post_json(f"{BOT_BASE_URL}/track-select/{BOT_TOKEN}", {
+                      "job_id": JOB_ID,
+                      "chat_id": SRC_CHAT_ID,
+                      "movie_title": CLEAN_TITLE,
+                      "tracks": scanned_tracks,
+                      "storage_type": "tigris"
+                  })
+
+                  # 3. Wait for User Confirmation
+                  decision = None
+                  wait_start = time.time()
+                  while time.time() - wait_start < 900:
+                      await asyncio.sleep(3)
+                      try:
+                          res = get_json(f"{BOT_BASE_URL}/job-decision/{BOT_TOKEN}/{JOB_ID}")
+                          if res.get("status") in ("confirmed", "cancelled"):
+                              decision = res
+                              break
+                      except Exception:
+                          pass
+
+                  if not decision or decision.get("status") == "cancelled":
+                      await safe_edit(status_msg, "🛑 **Job Cancelled / Timed out.**")
+                      return
+
+                  keep_indices = decision.get("keep_indices", [])
+                  extra_audio_ids = [int(x) for x in decision.get("extra_audio_ids", [])]
+
+                  # 4. Download Extra Audios
+                  custom_audios = []
+                  for idx, a_id in enumerate(extra_audio_ids, start=1):
+                      a_msg = await client.get_messages(SRC_CHAT_ID, ids=a_id)
+                      if not a_msg or not a_msg.media:
+                          continue
+                      await safe_edit(status_msg, f"⬇️ **Downloading Extra Audio ({idx}/{len(extra_audio_ids)})...**")
+                      a_path = await asyncio.wait_for(
+                          fast_download(client, a_msg, reply=status_msg, download_folder="work/"),
+                          timeout=600
+                      )
+                      a_probe = probe_file(a_path)
+                      a_st = next((s for s in a_probe.get("streams", []) if s.get("codec_type") == "audio"), {})
+                      a_tags = a_st.get("tags", {}) or {}
+
+                      iso, lang_name = detect_lang_from_text(a_msg.text or "")
+                      if iso == "und":
+                          code = (a_tags.get("language") or "").lower()
+                          if code in LANG_MAP:
+                              iso, lang_name = LANG_MAP[code]
+                      if iso == "und":
+                          iso, lang_name = detect_lang_from_text(a_tags.get("title") or "")
+                      if iso == "und":
+                          iso, lang_name = detect_lang_from_text(os.path.basename(a_path))
+                      if iso == "und":
+                          lang_name = f"Extra Audio {idx}"
+
+                      custom_audios.append((a_path, iso, lang_name, format_audio_desc(a_st)))
+
+                  # 5. Remux & Auto-Update Filename
+                  cmd = ["ffmpeg", "-y", "-i", movie_file]
+                  for a_path, _, _, _ in custom_audios:
+                      cmd += ["-i", a_path]
+
+                  cmd += ["-map", "0:v:0"]
+                  final_audio_meta = []
+
+                  for idx in keep_indices:
+                      if 0 <= idx < len(scanned_tracks):
+                          tr = scanned_tracks[idx]
+                          cmd += ["-map", f"0:a:{idx}"]
+                          final_audio_meta.append((tr["iso"], tr["lang"], tr["desc"]))
+
+                  for i, (_, iso, lang_name, desc) in enumerate(custom_audios):
+                      cmd += ["-map", f"{i+1}:a:0"]
+                      final_audio_meta.append((iso, lang_name, desc))
+
+                  out_name = build_updated_filename(CLEAN_TITLE, final_audio_meta, ".mkv")
+                  final_title_meta = os.path.splitext(out_name)[0]
+                  out_mkv = f"work/{out_name}"
+
+                  cmd += ["-map", "0:s?"]
+                  cmd += ["-map_metadata", "-1", "-c:v", "copy", "-c:a", "copy"]
+
+                  for i, st in enumerate(sub_streams):
+                      s_codec = (st.get("codec_name") or "").lower()
+                      cmd += [f"-c:s:{i}", "srt" if s_codec == "mov_text" else "copy"]
+
+                  cmd += ["-metadata", f"title={final_title_meta}"]
+
+                  for i, (iso, lang_name, desc) in enumerate(final_audio_meta):
+                      track_label = f"{lang_name} ({desc})" if desc else lang_name
+                      cmd += [
+                          f"-metadata:s:a:{i}", f"language={iso}",
+                          f"-metadata:s:a:{i}", f"title={track_label}"
+                      ]
+
+                  for i, st in enumerate(sub_streams):
+                      tags = st.get("tags", {}) or {}
+                      code = (tags.get("language") or "").lower()
+                      if code in LANG_MAP:
+                          iso, lang_name = LANG_MAP[code]
+                      else:
+                          iso, lang_name = detect_lang_from_text(tags.get("title") or "")
+                          if iso == "und":
+                              iso, lang_name = ("eng", "English")
+                      cmd += [
+                          f"-metadata:s:s:{i}", f"language={iso}",
+                          f"-metadata:s:s:{i}", f"title={lang_name}"
+                      ]
+
+                  cmd.append(out_mkv)
+                  await run_ffmpeg_with_progress(
+                      cmd, total_duration, "Step 1/2: Remuxing Main HD", out_name, status_msg, stall_timeout=180
+                  )
+
+                  if os.path.exists(movie_file):
+                      os.remove(movie_file)
+                  shutil.rmtree("magnet_dl", ignore_errors=True)
+                  shutil.rmtree("direct_dl", ignore_errors=True)
+                  for a_path, _, _, _ in custom_audios:
+                      if os.path.exists(a_path):
+                          os.remove(a_path)
+
+                  # 6. Manual Tigris Bucket Select (60s Timeout -> Auto Best-Fit)
+                  exact_gb = round(os.path.getsize(out_mkv) / (1024 ** 3), 2)
+                  picked_info = ""
+
+                  if BOT_BASE_URL:
+                      await safe_edit(
+                          status_msg,
+                          f"🪣 **Tigris Bucket Select Menu Pampisthunna (`{exact_gb} GB`)...**\n🎬 `{out_name}`"
+                      )
+                      sel_req = post_json(
+                          f"{BOT_BASE_URL}/tigris-bucket-select/{BOT_TOKEN}",
+                          {
+                              "job_id": JOB_ID,
+                              "chat_id": SRC_CHAT_ID,
+                              "movie_title": out_name,
+                              "needed_gb": exact_gb,
+                          },
+                      )
+                      if not sel_req.get("ok"):
+                          summary_lines = "\n".join(f"• `{s}`" for s in sel_req.get("summary", []))
+                          await safe_edit(
+                              status_msg,
+                              f"🚨 **Tigris Storage Full Alert!**\n\n"
+                              f"🎬 `{out_name}`\n📦 Exact Size: `{exact_gb} GB`\n\n"
+                              f"{summary_lines}\n\n👉 Kotha Tigris account add chey (`/addtigris`) leda 4.8 GB lopala print vaadu."
+                          )
+                          return
+
+                      await safe_edit(
+                          status_msg,
+                          f"🪣 **Waiting for Bucket Selection (`{exact_gb} GB`)...**\n"
+                          f"👇 Kindha menu lo bucket select chey ({BUCKET_SELECT_TIMEOUT}s lo select cheyakapothe bot automatic ga set ayye bucket lo upload chesthundi)."
+                      )
+
+                      b_decision = None
+                      b_wait = time.time()
+                      while time.time() - b_wait < BUCKET_SELECT_TIMEOUT:
+                          await asyncio.sleep(2)
+                          try:
+                              res = get_json(f"{BOT_BASE_URL}/tigris-bucket-decision/{BOT_TOKEN}/{JOB_ID}")
+                              if res.get("status") in ("selected", "cancelled"):
+                                  b_decision = res
+                                  break
+                          except Exception:
+                              pass
+
+                      # Timeout ayithe automatic Best-Fit bucket fetch cheyadam
+                      if not b_decision:
+                          b_decision = get_json(
+                              f"{BOT_BASE_URL}/tigris-bucket-decision/{BOT_TOKEN}/{JOB_ID}?timeout=1"
+                          )
+
+                      if not b_decision or b_decision.get("status") != "selected":
+                          await safe_edit(status_msg, "🛑 **Tigris Upload Cancelled.**")
+                          return
+
+                      TIGRIS_ACCESS_KEY = b_decision["keyId"]
+                      TIGRIS_SECRET_KEY = b_decision["appKey"]
+                      TIGRIS_BUCKET = b_decision["bucket"]
+                      print(f"::add-mask::{TIGRIS_ACCESS_KEY}", flush=True)
+                      print(f"::add-mask::{TIGRIS_SECRET_KEY}", flush=True)
+
+                      mode_tag = (
+                          "Timeout → Auto"
+                          if b_decision.get("mode") == "timeout_auto"
+                          else ("Auto Best-Fit" if b_decision.get("mode") == "auto" else "Manual")
+                      )
+                      picked_info = (
+                          f" ({b_decision['name']} • {mode_tag} • "
+                          f"{b_decision['usedGB']} GB → {round(b_decision['usedGB'] + exact_gb, 2)}/5 GB)"
+                      )
+
+                  if TIGRIS_BUCKET in ("AUTO", "SELECT", ""):
+                      raise RuntimeError("No Tigris bucket selected for upload.")
+
+                  # 7. Upload Main HD to Tigris (No file links sent)
+                  hd_size_gb = await upload_to_tigris_rclone(out_mkv, out_name, "Main HD", status_msg)
+
+                  if os.path.exists(out_mkv):
+                      os.remove(out_mkv)
+
+                  total_time = fmt_dur(time.time() - t0)
+                  lang_summary = ", ".join(f"{ln} ({desc})" for _, ln, desc in final_audio_meta)
+                  await safe_edit(
+                      status_msg,
+                      f"✅ **Movie Uploaded to Tigris in {total_time}!**\n\n"
+                      f"🎬 **Main HD:** `{out_name}` ({hd_size_gb} GB)\n"
+                      f"🎧 **Audios ({len(final_audio_meta)}):** `{lang_summary}`\n"
+                      f"💬 **Subtitles:** `{len(sub_streams)}` (Clean)\n"
+                      f"🪣 **Bucket:** `{TIGRIS_BUCKET}`{picked_info}"
+                  )
+              except Exception as e:
+                  await safe_edit(status_msg, f"❌ **Tigris Upload Failed:**\n`{str(e)[:900]}`")
+                  raise
+              finally:
+                  shutil.rmtree("magnet_dl", ignore_errors=True)
+                  shutil.rmtree("direct_dl", ignore_errors=True)
+                  await client.disconnect()
+                  cb_url = os.environ.get("CALLBACK_URL", "").strip()
+                  if cb_url:
+                      try:
+                          req = urllib.request.Request(cb_url, method="POST")
+                          urllib.request.urlopen(req, timeout=15)
+                      except Exception:
+                          pass
+
+          asyncio.run(main())
+          EOF
