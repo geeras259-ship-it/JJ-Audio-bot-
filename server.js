@@ -1385,7 +1385,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(chatId, msgId, "🛑 <b>Tigris Upload Cancelled!</b>\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
       }
 
-      // --- Tigris Accounts, Login, Browse, Rename, Edit Audio, Delete ---
+      // --- Tigris Accounts, Add Flow (Next Button), Login, Browse, Rename, Edit Audio, Delete ---
       if (data === "tigris_accounts") {
         if (!tigrisAccounts.length) await loadTigrisAccounts();
         const ui = getTigrisAccountsUI();
@@ -1395,6 +1395,22 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       if (data === "add_tigris") {
         userState.set(chatId, { mode: "wait_tg_email", promptMsgId: msgId });
         return editMsg(chatId, msgId, ADD_TIGRIS_STEP1_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
+      }
+
+      if (data === "tg_add_next") {
+        const st = userState.get(chatId);
+        if (!st || st.mode !== "wait_tg_next") {
+          return editMsg(chatId, msgId, "⚠️ Session expired. Malli <b>➕ Add Tigris</b> click chey.", MAIN_MENU_BTN);
+        }
+        st.mode = "wait_tg_ak";
+        return editMsg(
+          chatId,
+          msgId,
+          "➕ <b>Add New Tigris Account (Step 4/5)</b>\n\n" +
+            `🟢 Email, Password &amp; Bucket (<code>${esc(st.bucket)}</code>) saved!\n` +
+            "4️⃣ Ippudu Tigris nunchi copy chesina <b>Access Key ID</b> (<code>tid_...</code>) direct ga ikkade paste chey:",
+          [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
+        );
       }
 
       if (data === "mode_tigris_up") {
@@ -2092,7 +2108,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
 
     const state = userState.get(chatId);
 
-    // --- Step-by-Step Add Tigris Flow (5 Steps) ---
+    // --- Step-by-Step Add Tigris Flow (Email -> Pass -> Bucket -> Next -> Keys) ---
     if (state?.mode === "wait_tg_email" && text && !text.startsWith("/")) {
       await deleteMsg(chatId, msgId);
       state.email = text;
@@ -2100,7 +2116,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return updateOrSend(
         chatId,
         state,
-        "➕ <b>Add New Tigris Account (Step 2/5)</b>\n\n🟢 Email saved!\n2️⃣ Ippudu Tigris <b>Password</b> pampu:",
+        "➕ <b>Add New Tigris Account (Step 2/5)</b>\n\n" +
+          "🟢 Email saved!\n" +
+          "2️⃣ Ippudu Tigris <b>Password</b> pampu:",
         [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
       );
     }
@@ -2108,12 +2126,32 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (state?.mode === "wait_tg_pass" && text && !text.startsWith("/")) {
       await deleteMsg(chatId, msgId);
       state.password = text;
-      state.mode = "wait_tg_ak";
+      state.mode = "wait_tg_bucket";
       return updateOrSend(
         chatId,
         state,
-        "➕ <b>Add New Tigris Account (Step 3/5)</b>\n\n🟢 Email &amp; Password saved!\n3️⃣ Ippudu <b>Access Key ID</b> (<code>tid_...</code>) pampu:",
+        "➕ <b>Add New Tigris Account (Step 3/5)</b>\n\n" +
+          "🟢 Email &amp; Password saved!\n" +
+          "3️⃣ Ippudu mee <b>Bucket Name</b> pampu (e.g., <code>jj-movies-01</code>):",
         [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
+      );
+    }
+
+    if (state?.mode === "wait_tg_bucket" && text && !text.startsWith("/")) {
+      await deleteMsg(chatId, msgId);
+      state.bucket = text;
+      state.mode = "wait_tg_next";
+      return updateOrSend(
+        chatId,
+        state,
+        "⏸ <b>Tigris lo Bucket &amp; Keys Create Cheyandi</b>\n\n" +
+          `<blockquote>🪣 Bucket Name: <code>${esc(state.bucket)}</code> <i>(tap to copy)</i></blockquote>\n` +
+          "Ippudu Tigris dashboard lo ee bucket create chesi, <b>Access Key ID</b> &amp; <b>Secret Key</b> generate chesukondi.\n\n" +
+          "Keys ready ayyaka kindha <b>Next ➡️</b> click chey:",
+        [
+          [{ text: "Next ➡️ (Keys Ready)", callback_data: "tg_add_next", style: "success" }],
+          [{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }],
+        ]
       );
     }
 
@@ -2124,7 +2162,9 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       return updateOrSend(
         chatId,
         state,
-        "➕ <b>Add New Tigris Account (Step 4/5)</b>\n\n🟢 Access Key ID saved!\n4️⃣ Ippudu <b>Secret Access Key</b> (<code>tsec_...</code>) pampu:",
+        "➕ <b>Add New Tigris Account (Step 5/5)</b>\n\n" +
+          "🟢 Access Key ID saved!\n" +
+          "5️⃣ Final ga <b>Secret Access Key</b> (<code>tsec_...</code>) direct ga ikkade paste chey:",
         [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
       );
     }
@@ -2132,36 +2172,29 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     if (state?.mode === "wait_tg_sk" && text && !text.startsWith("/")) {
       await deleteMsg(chatId, msgId);
       state.secretAccessKey = text;
-      state.mode = "wait_tg_bucket";
-      return updateOrSend(
-        chatId,
-        state,
-        "➕ <b>Add New Tigris Account (Step 5/5)</b>\n\n🟢 Keys saved!\n5️⃣ Final ga <b>Bucket Name</b> pampu:",
-        [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
-      );
-    }
-
-    if (state?.mode === "wait_tg_bucket" && text && !text.startsWith("/")) {
-      await deleteMsg(chatId, msgId);
       const newAcc = {
         name: `Tigris_${tigrisAccounts.length + 1}`,
         email: state.email,
         password: state.password,
         accessKeyId: state.accessKeyId,
         secretAccessKey: state.secretAccessKey,
-        bucket: text,
+        bucket: state.bucket,
         endpoint: TIGRIS_ENDPOINT,
       };
 
       await updateOrSend(chatId, state, "⏳ <b>Verifying Tigris S3 credentials...</b>");
       const check = await listTigrisFiles(newAcc);
       if (!check.ok) {
-        userState.set(chatId, { mode: "wait_tg_email", promptMsgId: state.promptMsgId });
+        state.mode = "wait_tg_ak";
         return updateOrSend(
           chatId,
           state,
-          `❌ <b>Tigris Verification Failed:</b> <code>${esc(check.error)}</code>\n\nKeys &amp; Bucket check chesi malli <b>Step 1/5 (Email)</b> nunchi pampu:`,
-          [[{ text: "⬅️ Back", callback_data: "cancel" }]]
+          `❌ <b>Tigris Verification Failed:</b> <code>${esc(check.error)}</code>\n\n` +
+            `Bucket (<code>${esc(state.bucket)}</code>) &amp; Keys check chesi malli <b>Step 4/5 (Access Key ID)</b> paste chey:`,
+          [
+            [{ text: "🔄 Restart From Email", callback_data: "add_tigris" }],
+            [{ text: "⬅️ Main Menu", callback_data: "cancel" }],
+          ]
         );
       }
 
