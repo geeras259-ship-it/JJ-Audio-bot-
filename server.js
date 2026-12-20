@@ -82,6 +82,20 @@ function fmtSize(bytes = 0) {
   return `${bytes} B`;
 }
 
+// --- Auto-Increment Tigris Bucket Name (jj-movies-01, jj-movies-02, ...) ---
+function getNextTigrisBucketName(accounts = tigrisAccounts) {
+  let maxNum = 0;
+  for (const acc of accounts) {
+    const m = String(acc.bucket || "").trim().match(/jj-movies-(\d+)$/i);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  const nextNum = Math.max(maxNum, accounts.length) + 1;
+  return `jj-movies-${String(nextNum).padStart(2, "0")}`;
+}
+
 function buildExtractPromptUI(selected = "all") {
   const mk = (key, label) => {
     const isSel = selected === key;
@@ -441,6 +455,23 @@ function buildTigrisFileBrowserUI(st) {
   text += `\nRename / Audio Edit / Delete cheyadaniki file click chey:`;
 
   return { text, buttons };
+}
+
+function moveToTigrisNextStep(chatId, state, bucketName) {
+  state.bucket = bucketName;
+  state.mode = "wait_tg_next";
+  return updateOrSend(
+    chatId,
+    state,
+    "⏸ <b>Tigris lo Bucket &amp; Keys Create Cheyandi</b>\n\n" +
+      `<blockquote>🪣 Bucket Name: <code>${esc(state.bucket)}</code> <i>(tap to copy)</i></blockquote>\n` +
+      "Ippudu Tigris dashboard lo ee bucket create chesi, <b>Access Key ID</b> &amp; <b>Secret Key</b> generate chesukondi.\n\n" +
+      "Keys ready ayyaka kindha <b>Next ➡️</b> click chey:",
+    [
+      [{ text: "Next ➡️ (Keys Ready)", callback_data: "tg_add_next", style: "success" }],
+      [{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }],
+    ]
+  );
 }
 
 // ================= B2 HELPERS =================
@@ -1385,7 +1416,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
         return editMsg(chatId, msgId, "🛑 <b>Tigris Upload Cancelled!</b>\n\n" + MAIN_MENU_TEXT, MAIN_MENU_BTN);
       }
 
-      // --- Tigris Accounts, Add Flow (Next Button), Login, Browse, Rename, Edit Audio, Delete ---
+      // --- Tigris Accounts, Add Flow (Auto-Numbered Bucket + Next Button), Login, Browse, Rename, Edit Audio, Delete ---
       if (data === "tigris_accounts") {
         if (!tigrisAccounts.length) await loadTigrisAccounts();
         const ui = getTigrisAccountsUI();
@@ -1393,8 +1424,18 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
       }
 
       if (data === "add_tigris") {
+        if (!tigrisAccounts.length) await loadTigrisAccounts();
         userState.set(chatId, { mode: "wait_tg_email", promptMsgId: msgId });
         return editMsg(chatId, msgId, ADD_TIGRIS_STEP1_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
+      }
+
+      if (data === "tg_use_next_bucket") {
+        const st = userState.get(chatId);
+        if (!st || st.mode !== "wait_tg_bucket") {
+          return editMsg(chatId, msgId, "⚠️ Session expired. Malli <b>➕ Add Tigris</b> click chey.", MAIN_MENU_BTN);
+        }
+        const bucketName = st.suggestedBucket || getNextTigrisBucketName(tigrisAccounts);
+        return moveToTigrisNextStep(chatId, st, bucketName);
       }
 
       if (data === "tg_add_next") {
@@ -1555,7 +1596,6 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
             { text: "⬅️ Back to Files", callback_data: `tg_p_${st.page || 0}` },
           ],
         ];
-        // No file URLs / links shown
         return editMsg(
           chatId,
           msgId,
@@ -2016,6 +2056,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
     }
 
     if (text === "/addtigris") {
+      if (!tigrisAccounts.length) await loadTigrisAccounts();
       const sent = await sendMsg(chatId, ADD_TIGRIS_STEP1_TEXT, [[{ text: "⬅️ Back", callback_data: "cancel" }]]);
       userState.set(chatId, { mode: "wait_tg_email", promptMsgId: sent?.result?.message_id });
       return;
@@ -2108,7 +2149,7 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
 
     const state = userState.get(chatId);
 
-    // --- Step-by-Step Add Tigris Flow (Email -> Pass -> Bucket -> Next -> Keys) ---
+    // --- Step-by-Step Add Tigris Flow (Email -> Pass -> Auto-Numbered Bucket -> Next -> Keys) ---
     if (state?.mode === "wait_tg_email" && text && !text.startsWith("/")) {
       await deleteMsg(chatId, msgId);
       state.email = text;
@@ -2125,34 +2166,30 @@ app.post(`/webhook/${BOT_TOKEN}`, async (req, res) => {
 
     if (state?.mode === "wait_tg_pass" && text && !text.startsWith("/")) {
       await deleteMsg(chatId, msgId);
+      if (!tigrisAccounts.length) await loadTigrisAccounts();
+      const nextBucket = getNextTigrisBucketName(tigrisAccounts);
+      const lastBucket = tigrisAccounts.length ? tigrisAccounts[tigrisAccounts.length - 1].bucket : "None";
       state.password = text;
+      state.suggestedBucket = nextBucket;
       state.mode = "wait_tg_bucket";
       return updateOrSend(
         chatId,
         state,
         "➕ <b>Add New Tigris Account (Step 3/5)</b>\n\n" +
           "🟢 Email &amp; Password saved!\n" +
-          "3️⃣ Ippudu mee <b>Bucket Name</b> pampu (e.g., <code>jj-movies-01</code>):",
-        [[{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }]]
+          `<blockquote>📦 Saved Buckets: <b>${tigrisAccounts.length}</b> (Last: <code>${esc(lastBucket)}</code>)\n` +
+          `🪣 Next Bucket: <code>${esc(nextBucket)}</code> <i>(tap to copy)</i></blockquote>\n` +
+          `3️⃣ Kindha <b>✅ Use ${esc(nextBucket)}</b> click chey, leda vere custom bucket name type chesi pampu:`,
+        [
+          [{ text: `✅ Use ${nextBucket}`, callback_data: "tg_use_next_bucket", style: "success" }],
+          [{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }],
+        ]
       );
     }
 
     if (state?.mode === "wait_tg_bucket" && text && !text.startsWith("/")) {
       await deleteMsg(chatId, msgId);
-      state.bucket = text;
-      state.mode = "wait_tg_next";
-      return updateOrSend(
-        chatId,
-        state,
-        "⏸ <b>Tigris lo Bucket &amp; Keys Create Cheyandi</b>\n\n" +
-          `<blockquote>🪣 Bucket Name: <code>${esc(state.bucket)}</code> <i>(tap to copy)</i></blockquote>\n` +
-          "Ippudu Tigris dashboard lo ee bucket create chesi, <b>Access Key ID</b> &amp; <b>Secret Key</b> generate chesukondi.\n\n" +
-          "Keys ready ayyaka kindha <b>Next ➡️</b> click chey:",
-        [
-          [{ text: "Next ➡️ (Keys Ready)", callback_data: "tg_add_next", style: "success" }],
-          [{ text: "❌ Cancel", callback_data: "cancel", style: "danger" }],
-        ]
-      );
+      return moveToTigrisNextStep(chatId, state, text);
     }
 
     if (state?.mode === "wait_tg_ak" && text && !text.startsWith("/")) {
