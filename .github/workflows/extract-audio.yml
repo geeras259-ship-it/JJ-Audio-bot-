@@ -1,4 +1,4 @@
-name: Fast Uncompressed Audio Extractor
+name: Fast Dolby EAC3 5.1 Audio Extractor
 
 on:
   workflow_dispatch:
@@ -43,7 +43,7 @@ jobs:
       - name: Install FFmpeg & aria2
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg aria2
 
-      - name: Ultra-Speed Download, Filter, Extract & 4x Parallel Upload
+      - name: Ultra-Speed Download, Filter, Extract EAC3 5.1 & 4x Parallel Upload
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -84,6 +84,10 @@ jobs:
           MAGNET_LINK = os.environ.get("MAGNET_LINK", "").strip()
           DIRECT_URL = os.environ.get("DIRECT_URL", "").strip()
           AUDIO_FILTER = (os.environ.get("AUDIO_FILTER") or "all").strip().lower()
+
+          # Best EAC3 5.1 bitrate for Soundbar ("256k" = ~240MB, "384k" = ~360MB, "192k" = ~180MB)
+          EAC3_BITRATE = "256k"
+          EAC3_BITRATE_NUM = 256000
 
           CANCEL_BTN = [[Button.inline("🛑 Cancel Extract", b"cancel_extract")]]
           BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -180,11 +184,6 @@ jobs:
               "kan": "Kannada", "kn": "Kannada",
               "mal": "Malayalam", "ml": "Malayalam",
               "eng": "English", "en": "English",
-          }
-          CODEC_EXT = {
-              "aac": "m4a", "ac3": "ac3", "eac3": "eac3",
-              "dts": "dts", "opus": "opus", "flac": "flac", "mp3": "mp3",
-              "truehd": "thd",
           }
           DOLBY_CODECS = {"eac3", "ac3", "dts", "truehd", "mlp"}
           TITLE_LANG_PATTERN = re.compile(
@@ -1048,7 +1047,7 @@ jobs:
               filter_name = FILTER_LABELS.get(AUDIO_FILTER, "All Tracks")
               status_msg = await client.send_message(
                   SRC_CHAT_ID,
-                  f"{mode_icon} **Extract Started!**\n🎬 `{RAW_TITLE}`\n🎛 **Filter:** `{filter_name}`\n\n⏳ Initializing...",
+                  f"{mode_icon} **EAC3 5.1 Extract Started!**\n🎬 `{RAW_TITLE}`\n🎛 **Filter:** `{filter_name}`\n\n⏳ Initializing...",
                   buttons=CANCEL_BTN,
               )
 
@@ -1131,22 +1130,28 @@ jobs:
                           lang = title_langs[idx] if idx < len(title_langs) else f"Track {idx+1}"
 
                       codec_raw = (st.get("codec_name") or "audio").lower()
-                      a_ext = CODEC_EXT.get(codec_raw, "mka")
                       ch = st.get("channels") or 0
-                      ch_desc = "7.1" if ch == 8 else ("5.1" if ch == 6 else ("Stereo" if ch == 2 else (f"{ch}ch" if ch else "")))
                       is_dolby = (codec_raw in DOLBY_CODECS) or (ch >= 6)
 
                       bps = st.get("bit_rate") or tags.get("BPS") or tags.get("BPS-eng")
-                      br_str = f"{round(int(bps) / 1000)} kbps" if bps and str(bps).isdigit() else ""
-                      desc = " • ".join([p for p in [codec_raw.upper(), ch_desc, br_str] if p]) or "Original Audio"
+                      bps_num = int(bps) if bps and str(bps).isdigit() else 0
 
-                      a_out = f"out_audio/{safe_title} - {lang} (Track {idx+1}).{a_ext}"
+                      # Already EAC3 5.1 within target bitrate -> direct copy without re-encoding
+                      copy_direct = (codec_raw == "eac3" and ch == 6 and 0 < bps_num <= EAC3_BITRATE_NUM + 10000)
+
+                      if copy_direct:
+                          desc = f"EAC3 • 5.1 • {round(bps_num / 1000)} kbps (Original Dolby)"
+                      else:
+                          desc = f"EAC3 • 5.1 • {EAC3_BITRATE} (Dolby Digital+)"
+
+                      a_out = f"out_audio/{safe_title} - {lang} [DD+ 5.1].eac3"
                       all_tracks.append({
                           "idx": idx,
                           "path": a_out,
                           "lang": lang,
                           "desc": desc,
                           "is_dolby": is_dolby,
+                          "copy_direct": copy_direct,
                       })
 
                   selected_tracks, fell_back = apply_audio_filter(all_tracks, AUDIO_FILTER)
@@ -1154,13 +1159,27 @@ jobs:
 
                   await safe_edit(
                       status_msg,
-                      f"⚙️ **Extracting {len(selected_tracks)}/{len(all_tracks)} Audio Track(s)...**\n"
+                      f"🔊 **Converting {len(selected_tracks)}/{len(all_tracks)} Track(s) to Dolby EAC3 5.1 ({EAC3_BITRATE})...**\n"
                       f"🎬 `{RAW_TITLE}`{fallback_note}"
                   )
 
-                  ffmpeg_cmd = ["ffmpeg", "-y", "-i", movie_file]
+                  ffmpeg_cmd = ["ffmpeg", "-y", "-threads", "0", "-i", movie_file]
                   for tr in selected_tracks:
-                      ffmpeg_cmd += ["-vn", "-map", f"0:a:{tr['idx']}", "-c:a", "copy", tr["path"]]
+                      if tr["copy_direct"]:
+                          ffmpeg_cmd += [
+                              "-vn", "-map", f"0:a:{tr['idx']}",
+                              "-c:a", "copy",
+                              tr["path"],
+                          ]
+                      else:
+                          ffmpeg_cmd += [
+                              "-vn", "-map", f"0:a:{tr['idx']}",
+                              "-c:a", "eac3",
+                              "-b:a", EAC3_BITRATE,
+                              "-ac", "6",
+                              "-ar", "48000",
+                              tr["path"],
+                          ]
 
                   subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -1182,7 +1201,7 @@ jobs:
                       caption = (
                           f"🎬 **{RAW_TITLE}**\n"
                           f"🌐 **Language:** {tr['lang']}\n"
-                          f"📝 **Description:** {tr['desc']}\n"
+                          f"🔊 **Audio:** {tr['desc']}\n"
                           f"⏱ **Runtime:** {runtime_str}\n"
                           f"📦 **Size:** {size_mb} MB"
                       )
@@ -1198,7 +1217,7 @@ jobs:
                       status_msg,
                       f"✅ **Done in {total_time}s!**\n"
                       f"🎬 `{RAW_TITLE}`\n"
-                      f"🎧 {total_tracks} uncompressed audio track(s) channel lo upload ayyayi{skip_txt}.",
+                      f"🔊 {total_tracks} Dolby EAC3 5.1 audio track(s) channel lo upload ayyayi{skip_txt}.",
                       buttons=None,
                   )
               except Exception as e:
